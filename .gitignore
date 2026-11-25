@@ -1,0 +1,8 @@
+target/
+node_modules/
+dist/
+__pycache__/
+.venv/
+.DS_Store
+/sdk/typescript/src/internal/wire/
+/sdk/typescript/src/internal/wire-validators.ts
