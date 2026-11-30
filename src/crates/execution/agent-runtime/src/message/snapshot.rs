@@ -46,10 +46,22 @@ fn message_needs_persistence_sanitization(message: &Message) -> bool {
     }
 }
 
+fn is_mcp_inline_media_object(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let kind = map.get("type").and_then(serde_json::Value::as_str);
+    matches!(kind, Some("image" | "audio"))
+        && map
+            .get("data")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|d| !d.is_empty())
+        && (map.contains_key("mimeType") || map.contains_key("mime_type"))
+}
+
 fn json_contains_data_url(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => {
-            map.contains_key("data_url") || map.values().any(json_contains_data_url)
+            map.contains_key("data_url")
+                || is_mcp_inline_media_object(map)
+                || map.values().any(json_contains_data_url)
         }
         serde_json::Value::Array(arr) => arr.iter().any(json_contains_data_url),
         _ => false,
@@ -105,6 +117,10 @@ fn redact_data_url_in_json(value: &mut serde_json::Value) {
             let had_data_url = map.remove("data_url").is_some();
             if had_data_url {
                 map.insert("has_data_url".to_string(), serde_json::json!(true));
+            }
+            if is_mcp_inline_media_object(map) {
+                map.remove("data");
+                map.insert("has_media_data".to_string(), serde_json::json!(true));
             }
             for child in map.values_mut() {
                 redact_data_url_in_json(child);

@@ -131,27 +131,65 @@ pub fn render_ptc_typescript_sdk_with_options(
 /// Render the SDK returned after a deferred tool definition has been loaded.
 ///
 /// The conversation reminder already explains the load workflow. This result
-/// only needs the loaded tool's concrete types and the generic call API used
-/// to invoke it.
+/// emits a typed `callTool` overload for the loaded deferred tool so scripts
+/// invoke it through `callTool(...)` rather than an unbound global identifier.
 pub fn render_ptc_loaded_tool_typescript_sdk(contract: &PtcToolContract) -> String {
-    let mut contract = contract.clone();
     let call_hint = format!(
-        "Invoke it with tools.callTool(\"{}\", args).",
-        contract.name
+        "Invoke with callTool(\"{}\", args) or tools.callTool(\"{}\", args).",
+        contract.name, contract.name
     );
-    contract.description = if contract.description.trim().is_empty() {
+    let desc = if contract.description.trim().is_empty() {
         call_hint
     } else {
         format!("{} {}", contract.description, call_hint)
     };
-    render_ptc_typescript_sdk_internal(&[contract], false, false, true)
+    let mut body = String::new();
+    body.push_str(&render_line_comment(&desc, ""));
+    body.push_str("declare function callTool(name: ");
+    body.push_str(&json_string_literal(&contract.name));
+    body.push_str(", args: ");
+    body.push_str(&schema_type_with_docs(&contract.input_schema, 0));
+    body.push_str("): Promise<");
+    body.push_str(&compact_schema_type(&contract.output_schema));
+    body.push_str(">;\n");
+    body.push_str(
+        "declare function callTool(name: string, args: Record<string, unknown>): Promise<unknown>;\n",
+    );
+    body
+}
+
+fn render_ptc_loaded_tool_python_sdk(contract: &PtcToolContract) -> String {
+    let mut output = String::from(
+        "from typing import Any, Literal, NotRequired, Protocol, Required, TypedDict, Union\n\n",
+    );
+    let args_alias = python_alias_name(&contract.name, "Args");
+    let output_alias = python_alias_name(&contract.name, "Output");
+    render_python_schema_alias(&mut output, &args_alias, &contract.input_schema);
+    render_python_schema_alias(&mut output, &output_alias, &contract.output_schema);
+    output.push_str("\nclass PtcToolBindings(Protocol):\n");
+    if !contract.description.trim().is_empty() {
+        for line in contract.description.lines() {
+            output.push_str("    # ");
+            output.push_str(line.trim());
+            output.push('\n');
+        }
+    }
+    output.push_str("    # Invoke via: await tools.call_tool(");
+    output.push_str(&json_string_literal(&contract.name));
+    output.push_str(", args)  # args: ");
+    output.push_str(&args_alias);
+    output.push_str(" -> ");
+    output.push_str(&output_alias);
+    output
+        .push_str("\n    async def call_tool(self, name: str, args: dict[str, Any]) -> Any: ...\n");
+    output
 }
 
 /// Render a loaded-tool SDK in the selected language.
 pub fn render_ptc_loaded_tool_sdk(contract: &PtcToolContract, language: PtcLanguage) -> String {
     match language {
         PtcLanguage::TypeScript => render_ptc_loaded_tool_typescript_sdk(contract),
-        PtcLanguage::Python => render_ptc_python_sdk(std::slice::from_ref(contract), false, true),
+        PtcLanguage::Python => render_ptc_loaded_tool_python_sdk(contract),
     }
 }
 
@@ -169,50 +207,72 @@ fn render_ptc_python_sdk(
         );
     }
     let mut methods = Vec::new();
+    let mut non_ident_methods = Vec::new();
     for contract in contracts {
         if contract.is_deferred {
-            continue;
-        }
-        if !is_python_identifier(&contract.name) {
             continue;
         }
         let args_alias = python_alias_name(&contract.name, "Args");
         let output_alias = python_alias_name(&contract.name, "Output");
         render_python_schema_alias(&mut output, &args_alias, &contract.input_schema);
         render_python_schema_alias(&mut output, &output_alias, &contract.output_schema);
-        methods.push((contract, args_alias, output_alias));
+        if is_python_identifier(&contract.name) {
+            methods.push((contract, args_alias, output_alias));
+        } else {
+            non_ident_methods.push((contract, args_alias, output_alias));
+        }
     }
 
     output.push_str("\nclass PtcToolBindings(Protocol):\n");
     for contract in contracts {
         if contract.is_deferred {
+            let desc = collapse_whitespace(&contract.description);
             output.push_str("    # Deferred tool: ");
             output.push_str(&contract.name);
-            output.push_str(
-                ". Load its SDK with tools.get_tool_spec before calling tools.call_tool.\n",
-            );
+            if !desc.is_empty() {
+                output.push_str(" — ");
+                output.push_str(&desc);
+            }
+            output.push_str(" (load with tools.get_tool_spec, invoke with tools.call_tool)\n");
             continue;
         }
-        let Some((_, args_alias, output_alias)) = methods
+        if let Some((_, args_alias, output_alias)) = methods
             .iter()
             .find(|(method, _, _)| method.name == contract.name)
-        else {
-            continue;
-        };
-        if !contract.description.trim().is_empty() {
-            for line in contract.description.lines() {
-                output.push_str("    # ");
-                output.push_str(line.trim());
-                output.push('\n');
+        {
+            if !contract.description.trim().is_empty() {
+                for line in contract.description.lines() {
+                    output.push_str("    # ");
+                    output.push_str(line.trim());
+                    output.push('\n');
+                }
             }
+            output.push_str("    async def ");
+            output.push_str(&contract.name);
+            output.push_str("(self, args: ");
+            output.push_str(args_alias);
+            output.push_str(") -> ");
+            output.push_str(output_alias);
+            output.push_str(": ...\n");
+        } else if let Some((_, args_alias, output_alias)) = non_ident_methods
+            .iter()
+            .find(|(method, _, _)| method.name == contract.name)
+        {
+            if !contract.description.trim().is_empty() {
+                for line in contract.description.lines() {
+                    output.push_str("    # ");
+                    output.push_str(line.trim());
+                    output.push('\n');
+                }
+            }
+            output.push_str("    # Non-identifier tool: call via `await tools.call_tool(");
+            output.push_str(&json_string_literal(&contract.name));
+            output.push_str(", args)` with args: ");
+            output.push_str(args_alias);
+            output.push_str(" -> ");
+            output.push_str(output_alias);
+            output.push('\n');
         }
-        output.push_str("    async def ");
-        output.push_str(&contract.name);
-        output.push_str("(self, args: ");
-        output.push_str(args_alias);
-        output.push_str(") -> ");
-        output.push_str(output_alias);
-        output.push_str(": ...\n");
     }
     if methods.is_empty() {
         output.push_str("    pass\n");
@@ -323,8 +383,9 @@ fn python_type_with_aliases(schema: &Value, alias: &str, aliases: &mut Vec<Strin
                 .filter_map(Value::as_str)
                 .enumerate()
                 .map(|(index, type_name)| {
+                    let variant = expand_type_union_variant(object, type_name);
                     python_type_with_aliases(
-                        &serde_json::json!({"type": type_name}),
+                        &variant,
                         &format!("{alias}Variant{}", index + 1),
                         aliases,
                     )
@@ -382,7 +443,7 @@ fn python_object_type(
     definition.push_str(alias);
     definition.push_str("\",\n    {\n");
     let mut fields = Vec::new();
-    for (name, property) in properties {
+    for (name, property) in ordered_schema_properties(object, properties) {
         let child_alias = format!("{}{}", alias, python_alias_component(name));
         let property_type = python_type_with_aliases(property, &child_alias, aliases);
         fields.push((
@@ -481,81 +542,110 @@ fn render_ptc_typescript_sdk_internal(
     include_shared_types: bool,
     include_call_tool_api: bool,
 ) -> String {
-    let mut output = String::new();
-    if include_shared_types {
-        output.push_str(
-            "export type PtcToolCallError = { code: string; message: string; details?: unknown };\n\n",
+    let mut body = String::new();
+
+    let mut non_identifier_direct: Vec<&PtcToolContract> = Vec::new();
+    let mut deferred_contracts: Vec<&PtcToolContract> = Vec::new();
+    let mut has_direct = false;
+
+    for contract in contracts {
+        if contract.is_deferred {
+            deferred_contracts.push(contract);
+            continue;
+        }
+        has_direct = true;
+        if is_typescript_global_tool_name(&contract.name) {
+            body.push_str(&render_line_comment(&contract.description, ""));
+            body.push_str("declare function ");
+            body.push_str(&contract.name);
+            body.push_str("(args: ");
+            body.push_str(&schema_type_with_docs(&contract.input_schema, 0));
+            body.push_str("): Promise<");
+            body.push_str(&compact_schema_type(&contract.output_schema));
+            body.push_str(">;\n");
+        } else {
+            non_identifier_direct.push(contract);
+        }
+    }
+
+    if !non_identifier_direct.is_empty() {
+        body.push_str("\ndeclare const tools: {\n");
+        for contract in &non_identifier_direct {
+            body.push_str(&render_line_comment(&contract.description, "  "));
+            body.push_str("  ");
+            body.push_str(&typescript_property_key(&contract.name));
+            body.push_str("(args: ");
+            body.push_str(&schema_type_with_docs(&contract.input_schema, 2));
+            body.push_str("): Promise<");
+            body.push_str(&compact_schema_type(&contract.output_schema));
+            body.push_str(">;\n");
+        }
+        body.push_str("};\n");
+    }
+
+    if !deferred_contracts.is_empty() {
+        if has_direct {
+            body.push('\n');
+        }
+        body.push_str(
+            "// Deferred tools — inspect with searchTools(query) or getToolSpec(name), then invoke with callTool(name, args):\n",
         );
+        for contract in &deferred_contracts {
+            let desc = contract
+                .description
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if desc.is_empty() {
+                body.push_str("// - ");
+                body.push_str(&contract.name);
+                body.push('\n');
+            } else {
+                body.push_str("// - ");
+                body.push_str(&contract.name);
+                body.push_str(": ");
+                body.push_str(&desc);
+                body.push('\n');
+            }
+        }
     }
 
-    output.push_str("export type ToolArgsMap = {\n");
-    for contract in contracts {
-        let description = if contract.is_deferred {
-            format!(
-                "{} Deferred tool: load its definition with tools.getToolSpec(\"{}\") first, then invoke it with tools.callTool(\"{}\", args).",
-                contract.description, contract.name, contract.name
-            )
-        } else {
-            contract.description.clone()
-        };
-        output.push_str(&render_jsdoc(&description, "  "));
-        output.push_str("  ");
-        output.push_str(&typescript_property_key(&contract.name));
-        output.push_str(": ");
-        if contract.is_deferred {
-            output.push_str("Record<string, unknown>");
-        } else {
-            output.push_str(&schema_type_with_docs(&contract.input_schema, 2));
-        }
-        output.push_str(";\n");
-    }
-    output.push_str("};\n\n");
-
-    output.push_str("export type ToolOutputMap = {\n");
-    for contract in contracts {
-        output.push_str("  ");
-        output.push_str(&typescript_property_key(&contract.name));
-        output.push_str(": ");
-        if contract.is_deferred {
-            output.push_str("unknown");
-        } else {
-            output.push_str(&schema_type_with_docs(&contract.output_schema, 2));
-        }
-        output.push_str(";\n");
-    }
-    output.push_str("};\n\n");
-
-    output.push_str("export type PtcToolBindings = {\n");
-    for contract in contracts {
-        if contract.is_deferred {
-            output.push_str(
-                "  /** Deferred tool placeholder. Load its schema with tools.getToolSpec and execute with tools.callTool; do not guess its arguments. */\n",
-            );
-        }
-        output.push_str("  ");
-        output.push_str(&typescript_property_key(&contract.name));
-        output.push_str("(args: ToolArgsMap[");
-        output.push_str(&json_string_literal(&contract.name));
-        output.push_str("]): Promise<ToolOutputMap[");
-        output.push_str(&json_string_literal(&contract.name));
-        output.push_str("]>;\n");
+    if include_deferred_tool_apis || include_call_tool_api {
+        body.push('\n');
     }
     if include_deferred_tool_apis {
-        output
-            .push_str("  /** Load a deferred tool definition into the current PTC operation. */\n");
-        output.push_str(
-            "  getToolSpec(name: string): Promise<{ language: string; sdk_source: string }>;\n",
+        body.push_str(
+            "declare function searchTools(query: string, max?: number): Promise<{ name: string; deferred: boolean; about: string }[]>;\n",
+        );
+        body.push_str(
+            "declare function getToolSpec(name: string): Promise<{ language: string; sdk_source: string }>;\n",
         );
     }
     if include_call_tool_api {
-        output
-            .push_str("  /** Execute a tool by name with arguments matching its loaded SDK. */\n");
-        output.push_str(
-            "  callTool(name: string, args: Record<string, unknown>): Promise<unknown>;\n",
+        body.push_str(
+            "declare function callTool(name: string, args: Record<string, unknown>): Promise<unknown>;\n",
         );
     }
-    output.push_str("};\n\n");
-    output.push_str("declare const tools: PtcToolBindings;\n");
+    if include_shared_types && (has_direct || include_deferred_tool_apis || include_call_tool_api) {
+        body.push_str("// All tools and helpers above are also accessible on `tools.<Name>`.\n");
+    }
+
+    let mut output = String::new();
+    if body.contains("JsonValue") {
+        output.push_str(
+            "type JsonValue = null | boolean | number | string | JsonValue[] | { [k: string]: JsonValue };\n",
+        );
+    }
+    if include_shared_types {
+        output.push_str(
+            "declare function log(...args: unknown[]): void;\n\
+declare function preview(value: unknown, maxChars?: number): string;\n\
+declare function sleep(ms: number): Promise<void>;\n\
+declare const console: { log(...a: unknown[]): void; info(...a: unknown[]): void; warn(...a: unknown[]): void; error(...a: unknown[]): void; debug(...a: unknown[]): void; tail(n?: number): string; buffer(): string };\n\
+declare var $last: unknown;\n\n",
+        );
+    }
+    output.push_str(&body);
     output
 }
 
@@ -564,15 +654,16 @@ pub fn ptc_run_code_input_schema() -> Value {
     serde_json::json!({
         "type": "object",
         "additionalProperties": false,
+        "x-property-order": ["code", "timeout_ms"],
         "properties": {
             "code": {
                 "type": "string",
-                "description": "TypeScript program. Call tools by name through the generated tools binding and return a JSON value."
+                "description": "JavaScript or TypeScript program executed in the persistent session VM. Call tools directly (e.g. `await Read({...})`) or via `tools.<Name>({...})`, and return a compact value via the final expression or `return`."
             },
             "timeout_ms": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Optional positive execution deadline in milliseconds."
+                "description": "Optional execution timeout in milliseconds (default 120000)."
             }
         },
         "required": ["code"]
@@ -583,7 +674,7 @@ pub fn ptc_run_code_input_schema_for_language(language: PtcLanguage) -> Value {
     let mut schema = ptc_run_code_input_schema();
     let description = match language {
         PtcLanguage::TypeScript => {
-            "TypeScript program. Call tools through the generated tools binding and return a JSON value."
+            "JavaScript or TypeScript program executed in the persistent session VM. Call tools directly (`await Read({...})`) or via `tools.<Name>({...})`, and return a compact value via the final expression or `return`."
         }
         PtcLanguage::Python => {
             "Python source code executed inside an existing async function. Use top-level `await`; do not call `asyncio.run`."
@@ -600,7 +691,10 @@ pub fn ptc_run_code_input_schema_for_language(language: PtcLanguage) -> Value {
 }
 
 pub fn ptc_run_code_description() -> String {
-    "Execute a TypeScript program that can call available tools through the provided `tools` binding and return a compact JSON value."
+    r#"Run JavaScript/TypeScript in a persistent session VM to invoke tools, compose multi-step workflows, and filter results locally before returning.
+- Batch into ONE script: each RunCode call is a full model round-trip, while tool calls inside a script are cheap and run concurrently with `Promise.all`. Combine independent reads/searches/commands and dependent chains into one call; return only when the next step needs your judgment.
+- Keep context lean: top-level variables (`const`/`let`/`function`) persist across RunCode calls in this session, so hold raw files, search hits, or logs in variables and return only distilled facts, paths, line ranges, or `preview(val)`. Oversized returns (>24k chars) auto-save to `$last` in the VM so you can slice `$last` next call without re-running.
+- Sealed VM (no `import`/`require`/`fs`/`process`): call tools directly (`await Read({...})`) or via `tools.<Name>({...})`. Return via the last expression (not a `const`/`let` declaration) or explicit `return`; Promise values inside a returned plain object are auto-awaited. Non-MCP tool failures resolve to `{ error, message }` (denials, cancellations, and MCP errors throw) — check `res?.error` before dereferencing fields. Use `log(...)` for extra output lines; `console.*` writes to an in-memory ring (`console.tail(n)`)."#
         .to_string()
 }
 
@@ -608,7 +702,7 @@ pub fn ptc_run_code_description_for_language(language: PtcLanguage) -> String {
     match language {
         PtcLanguage::TypeScript => ptc_run_code_description(),
         PtcLanguage::Python => {
-            "Execute a Python program that can call available tools through the provided `tools` binding and return a compact JSON value. The program runs inside an existing async event loop, so use top-level `await` and do not call `asyncio.run`. Use Python syntax only. Do not emit TypeScript/JavaScript syntax such as `const`, `let`, `Promise`, or `=>`. The runtime has already imported and bound `asyncio` and `json` in the execution scope, so use them directly. Do not import other modules, including `os`, `pathlib`, `subprocess`, `requests`, and similar modules.".to_string()
+            "Execute a Python program that can call available tools through the provided `tools` binding and return a compact JSON value. Batch multi-step reads, searches, and commands into one call (`asyncio.gather` for concurrency) and filter raw output in code before returning. Runs inside an existing async event loop: use top-level `await`, never `asyncio.run`. Use Python syntax only (no `const`, `let`, `Promise`, or `=>`). Only pre-bound `asyncio` and `json` are available; do not import `os`, `pathlib`, `subprocess`, `requests`, or other modules.".to_string()
         }
     }
 }
@@ -628,7 +722,7 @@ pub fn render_ptc_tool_calling_guide_for_language(
         return render_ptc_tool_calling_guide_with_options(sdk_source, include_deferred_tool_apis);
     }
     let deferred_guidance = if include_deferred_tool_apis {
-        "\n\nFor deferred tools:\n1. Await `tools.get_tool_spec(\"tool_name\")` before choosing arguments.\n2. Read the returned `sdk_source`, which contains the input and output types.\n3. Await `tools.call_tool(\"tool_name\", args)` with arguments matching that SDK.\nDo not infer deferred tool arguments from the placeholder type."
+        "\n\nFor deferred tools: await `tools.get_tool_spec(\"tool_name\")` first, read `sdk_source`, then await `tools.call_tool(\"tool_name\", args)`. Never guess deferred tool arguments."
     } else {
         ""
     };
@@ -646,15 +740,78 @@ pub fn render_ptc_tool_calling_guide_with_options(
     include_deferred_tool_apis: bool,
 ) -> String {
     let deferred_guidance = if include_deferred_tool_apis {
-        "\n\nFor deferred tools:\n1. Call `tools.getToolSpec(\"tool_name\")` before choosing arguments.\n2. Read the returned `sdk_source`, which contains the input and output types.\n3. Call `tools.callTool(\"tool_name\", args)` with arguments matching that SDK.\nDo not infer deferred tool arguments from the placeholder `Record<string, unknown>` type."
+        "\nFor deferred or MCP tools: discover with `await searchTools(query)` if needed, load full types with `await getToolSpec(\"tool_name\")` (read `sdk_source`), then invoke with `await callTool(\"tool_name\", args)` — never guess deferred arguments."
     } else {
         ""
     };
     format!(
-        "# Tool Calling Guide\nUse `RunCode` with a TypeScript program. Call tools through the generated `tools` binding and return a JSON-serializable value. The binding includes direct tool signatures.{}\n\nGenerated SDK:\n```ts\n{}\n```",
+        "# Tool Calling Guide (Code Mode)\nCall tools from `RunCode` using JavaScript/TypeScript. Prefer batching related calls in one script with `Promise.all` and returning only filtered results.{}\n\n```ts\n{}\n```",
         deferred_guidance,
         sdk_source.trim(),
     )
+}
+
+fn ordered_schema_properties<'a>(
+    object: &'a Map<String, Value>,
+    properties: &'a Map<String, Value>,
+) -> Vec<(&'a String, &'a Value)> {
+    let mut ordered = Vec::with_capacity(properties.len());
+    let mut seen = std::collections::HashSet::with_capacity(properties.len());
+    if let Some(explicit) = object.get("x-property-order").and_then(Value::as_array) {
+        for key in explicit.iter().filter_map(Value::as_str) {
+            if let Some((k, v)) = properties.get_key_value(key) {
+                if seen.insert(k.as_str()) {
+                    ordered.push((k, v));
+                }
+            }
+        }
+    }
+    if let Some(required) = object.get("required").and_then(Value::as_array) {
+        for key in required.iter().filter_map(Value::as_str) {
+            if let Some((k, v)) = properties.get_key_value(key) {
+                if seen.insert(k.as_str()) {
+                    ordered.push((k, v));
+                }
+            }
+        }
+    }
+    for (k, v) in properties {
+        if seen.insert(k.as_str()) {
+            ordered.push((k, v));
+        }
+    }
+    ordered
+}
+
+fn is_generic_json_value_any_of(variants: &[Value]) -> bool {
+    if variants.len() != 6 {
+        return false;
+    }
+    let mut has = [false; 6];
+    for variant in variants {
+        let Some(obj) = variant.as_object() else {
+            return false;
+        };
+        match obj.get("type").and_then(Value::as_str) {
+            Some("null") => has[0] = true,
+            Some("boolean") => has[1] = true,
+            Some("number") => has[2] = true,
+            Some("string") => has[3] = true,
+            Some("array") => has[4] = true,
+            Some("object") => has[5] = true,
+            _ => return false,
+        }
+    }
+    has.into_iter().all(|flag| flag)
+}
+
+fn expand_type_union_variant(object: &Map<String, Value>, type_name: &str) -> Value {
+    if type_name == "null" {
+        return serde_json::json!({ "type": "null" });
+    }
+    let mut variant = object.clone();
+    variant.insert("type".to_string(), Value::String(type_name.to_string()));
+    Value::Object(variant)
 }
 
 fn schema_type(schema: &Value) -> String {
@@ -681,6 +838,9 @@ fn schema_type(schema: &Value) -> String {
         if let Some(variants) = object.get(key).and_then(Value::as_array) {
             if variants.is_empty() {
                 return "unknown".to_string();
+            }
+            if is_generic_json_value_any_of(variants) {
+                return "JsonValue".to_string();
             }
             return variants
                 .iter()
@@ -714,9 +874,7 @@ fn schema_type(schema: &Value) -> String {
                 let Some(type_name) = type_value.as_str() else {
                     return "unknown".to_string();
                 };
-                let mut variant = Map::new();
-                variant.insert("type".to_string(), Value::String(type_name.to_string()));
-                schema_type(&Value::Object(variant))
+                schema_type(&expand_type_union_variant(object, type_name))
             })
             .collect::<Vec<_>>()
             .join(" | ");
@@ -735,6 +893,11 @@ fn schema_type(schema: &Value) -> String {
         Some("object") => object_type(object),
         Some("true") => "unknown".to_string(),
         Some("false") => "never".to_string(),
+        None if object.contains_key("properties")
+            || object.contains_key("additionalProperties") =>
+        {
+            object_type(object)
+        }
         _ => "unknown".to_string(),
     }
 }
@@ -748,7 +911,7 @@ fn object_type(object: &Map<String, Value>) -> String {
                 Value::Bool(true) => "Record<string, unknown>".to_string(),
                 _ => format!("Record<string, {}>", schema_type(value)),
             })
-            .unwrap_or_else(|| "unknown".to_string());
+            .unwrap_or_else(|| "Record<string, unknown>".to_string());
     };
 
     if properties.is_empty() {
@@ -771,7 +934,7 @@ fn object_type(object: &Map<String, Value>) -> String {
         .unwrap_or_default();
 
     let mut output = String::from("{ ");
-    for (name, property) in properties {
+    for (name, property) in ordered_schema_properties(object, properties) {
         output.push_str(&quote_property_key(name));
         if !required.contains(name.as_str()) {
             output.push('?');
@@ -782,6 +945,134 @@ fn object_type(object: &Map<String, Value>) -> String {
     }
     if !matches!(object.get("additionalProperties"), Some(Value::Bool(false))) {
         output.push_str("[key: string]: unknown; ");
+    }
+    output.push('}');
+    output
+}
+
+fn format_ts_array(item_type: String) -> String {
+    let is_simple = !item_type.is_empty()
+        && item_type
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$');
+    if is_simple {
+        format!("{item_type}[]")
+    } else {
+        format!("Array<{item_type}>")
+    }
+}
+
+/// Compact single-line TypeScript projection used for SDK return types (unquoted
+/// identifier keys, `T[]` array shorthand, no JSDoc expansion).
+fn compact_schema_type(schema: &Value) -> String {
+    let Some(object) = schema.as_object() else {
+        return "unknown".to_string();
+    };
+    if let Some(constant) = object.get("const") {
+        return json_literal_type(constant);
+    }
+    if let Some(enum_values) = object.get("enum").and_then(Value::as_array) {
+        if enum_values.is_empty() {
+            return "never".to_string();
+        }
+        return enum_values
+            .iter()
+            .map(json_literal_type)
+            .collect::<Vec<_>>()
+            .join(" | ");
+    }
+    for key in ["oneOf", "anyOf"] {
+        if let Some(variants) = object.get(key).and_then(Value::as_array) {
+            if variants.is_empty() {
+                return "unknown".to_string();
+            }
+            if is_generic_json_value_any_of(variants) {
+                return "JsonValue".to_string();
+            }
+            return variants
+                .iter()
+                .map(compact_schema_type)
+                .collect::<Vec<_>>()
+                .join(" | ");
+        }
+    }
+    if let Some(all_of) = object.get("allOf").and_then(Value::as_array) {
+        if all_of.is_empty() {
+            return "unknown".to_string();
+        }
+        return all_of
+            .iter()
+            .map(compact_schema_type)
+            .collect::<Vec<_>>()
+            .join(" & ");
+    }
+    if let Some(types) = object.get("type").and_then(Value::as_array) {
+        if types.is_empty() {
+            return "unknown".to_string();
+        }
+        return types
+            .iter()
+            .map(|type_value| {
+                let Some(type_name) = type_value.as_str() else {
+                    return "unknown".to_string();
+                };
+                compact_schema_type(&expand_type_union_variant(object, type_name))
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+    }
+    match object.get("type").and_then(Value::as_str) {
+        Some("null") => "null".to_string(),
+        Some("boolean") => "boolean".to_string(),
+        Some("integer") | Some("number") => "number".to_string(),
+        Some("string") => "string".to_string(),
+        Some("array") => object
+            .get("items")
+            .map(compact_schema_type)
+            .map(format_ts_array)
+            .unwrap_or_else(|| "unknown[]".to_string()),
+        Some("object") => compact_object_type(object),
+        Some("true") => "unknown".to_string(),
+        Some("false") => "never".to_string(),
+        None if object.contains_key("properties")
+            || object.contains_key("additionalProperties") =>
+        {
+            compact_object_type(object)
+        }
+        _ => "unknown".to_string(),
+    }
+}
+
+fn compact_object_type(object: &Map<String, Value>) -> String {
+    let Some(properties) = object.get("properties").and_then(Value::as_object) else {
+        return object_type(object);
+    };
+    if properties.is_empty() {
+        return object_type(object);
+    }
+    let required = object
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<std::collections::BTreeSet<_>>()
+        })
+        .unwrap_or_default();
+
+    let mut output = String::from("{ ");
+    for (name, property) in ordered_schema_properties(object, properties) {
+        output.push_str(&typescript_property_key(name));
+        if !required.contains(name.as_str()) {
+            output.push('?');
+        }
+        output.push_str(": ");
+        output.push_str(&compact_schema_type(property));
+        output.push_str("; ");
+    }
+    if !matches!(object.get("additionalProperties"), Some(Value::Bool(false))) {
+        output.push_str("[k: string]: unknown; ");
     }
     output.push('}');
     output
@@ -814,6 +1105,9 @@ fn schema_type_with_docs(schema: &Value, indent: usize) -> String {
             if variants.is_empty() {
                 return "unknown".to_string();
             }
+            if is_generic_json_value_any_of(variants) {
+                return "JsonValue".to_string();
+            }
             return variants
                 .iter()
                 .map(|variant| schema_type_with_docs(variant, indent))
@@ -833,13 +1127,34 @@ fn schema_type_with_docs(schema: &Value, indent: usize) -> String {
             .join(" & ");
     }
 
+    if let Some(types) = object.get("type").and_then(Value::as_array) {
+        if types.is_empty() {
+            return "unknown".to_string();
+        }
+        return types
+            .iter()
+            .map(|type_value| {
+                let Some(type_name) = type_value.as_str() else {
+                    return "unknown".to_string();
+                };
+                schema_type_with_docs(&expand_type_union_variant(object, type_name), indent)
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+    }
+
     match object.get("type").and_then(Value::as_str) {
         Some("array") => object
             .get("items")
-            .map(|item| format!("Array<{}>", schema_type_with_docs(item, indent)))
-            .unwrap_or_else(|| "Array<unknown>".to_string()),
+            .map(|item| format_ts_array(schema_type_with_docs(item, indent)))
+            .unwrap_or_else(|| "unknown[]".to_string()),
         Some("object") => object_type_with_docs(object, indent),
-        _ => schema_type(schema),
+        None if object.contains_key("properties")
+            || object.contains_key("additionalProperties") =>
+        {
+            object_type_with_docs(object, indent)
+        }
+        _ => compact_schema_type(schema),
     }
 }
 
@@ -866,39 +1181,64 @@ fn object_type_with_docs(object: &Map<String, Value>, indent: usize) -> String {
     let closing_indent = " ".repeat(indent);
     let mut output = String::from("{\n");
 
-    for (name, property) in properties {
-        if let Some(description) = property.get("description").and_then(Value::as_str) {
-            output.push_str(&render_jsdoc(description, &property_indent));
+    for (name, property) in ordered_schema_properties(object, properties) {
+        let rendered_type = schema_type_with_docs(property, indent + 2);
+        let desc = property
+            .get("description")
+            .and_then(Value::as_str)
+            .map(collapse_whitespace)
+            .filter(|s| !s.is_empty());
+        if rendered_type.contains('\n') {
+            if let Some(description) = desc.as_deref() {
+                output.push_str(&property_indent);
+                output.push_str("// ");
+                output.push_str(description);
+                output.push('\n');
+            }
+            output.push_str(&property_indent);
+            output.push_str(&typescript_property_key(name));
+            if !required.contains(name.as_str()) {
+                output.push('?');
+            }
+            output.push_str(": ");
+            output.push_str(&rendered_type);
+            output.push_str(";\n");
+        } else {
+            output.push_str(&property_indent);
+            output.push_str(&typescript_property_key(name));
+            if !required.contains(name.as_str()) {
+                output.push('?');
+            }
+            output.push_str(": ");
+            output.push_str(&rendered_type);
+            output.push(';');
+            if let Some(description) = desc.as_deref() {
+                output.push_str(" // ");
+                output.push_str(description);
+            }
+            output.push('\n');
         }
-        output.push_str(&property_indent);
-        output.push_str(&typescript_property_key(name));
-        if !required.contains(name.as_str()) {
-            output.push('?');
-        }
-        output.push_str(": ");
-        output.push_str(&schema_type_with_docs(property, indent + 2));
-        output.push_str(";\n");
     }
 
     if !matches!(object.get("additionalProperties"), Some(Value::Bool(false))) {
         output.push_str(&property_indent);
-        output.push_str("[key: string]: unknown;\n");
+        output.push_str("[k: string]: unknown;\n");
     }
     output.push_str(&closing_indent);
     output.push('}');
     output
 }
 
-fn render_jsdoc(description: &str, indent: &str) -> String {
-    let description = description
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace("*/", "* /");
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn render_line_comment(description: &str, indent: &str) -> String {
+    let description = collapse_whitespace(description);
     if description.is_empty() {
         return String::new();
     }
-    format!("{indent}/** {description} */\n")
+    format!("{indent}// {description}\n")
 }
 
 fn quote_property_key(value: &str) -> String {
@@ -911,6 +1251,84 @@ fn typescript_property_key(value: &str) -> String {
     } else {
         json_string_literal(value)
     }
+}
+
+fn is_typescript_global_tool_name(value: &str) -> bool {
+    is_typescript_identifier(value)
+        && !matches!(
+            value,
+            "break"
+                | "case"
+                | "catch"
+                | "class"
+                | "const"
+                | "continue"
+                | "debugger"
+                | "default"
+                | "delete"
+                | "do"
+                | "else"
+                | "enum"
+                | "export"
+                | "extends"
+                | "false"
+                | "finally"
+                | "for"
+                | "function"
+                | "if"
+                | "import"
+                | "in"
+                | "instanceof"
+                | "let"
+                | "new"
+                | "null"
+                | "return"
+                | "super"
+                | "switch"
+                | "this"
+                | "throw"
+                | "true"
+                | "try"
+                | "typeof"
+                | "var"
+                | "void"
+                | "while"
+                | "with"
+                | "yield"
+                | "await"
+                | "tools"
+                | "log"
+                | "preview"
+                | "sleep"
+                | "console"
+                | "callTool"
+                | "getToolSpec"
+                | "searchTools"
+                | "describeTool"
+                | "Object"
+                | "Array"
+                | "Promise"
+                | "Map"
+                | "Set"
+                | "JSON"
+                | "Math"
+                | "Date"
+                | "Error"
+                | "RegExp"
+                | "String"
+                | "Number"
+                | "Boolean"
+                | "Symbol"
+                | "BigInt"
+                | "Function"
+                | "URL"
+                | "URLSearchParams"
+                | "Buffer"
+                | "setTimeout"
+                | "clearTimeout"
+                | "setInterval"
+                | "clearInterval"
+        )
 }
 
 fn is_typescript_identifier(value: &str) -> bool {
@@ -1008,7 +1426,7 @@ mod tests {
             "additionalProperties": false
         }));
 
-        assert_eq!(result, "{ \"limit\"?: number; \"path\": string; }");
+        assert_eq!(result, "{ \"path\": string; \"limit\"?: number; }");
     }
 
     #[test]
@@ -1029,7 +1447,7 @@ mod tests {
     }
 
     #[test]
-    fn sdk_quotes_arbitrary_tool_names_and_contains_input_and_output_maps() {
+    fn sdk_quotes_arbitrary_tool_names_and_emits_single_pass_declarations() {
         let mut contract = PtcToolContract::new(
             "tool.with-dash",
             "demo",
@@ -1039,10 +1457,11 @@ mod tests {
         contract.is_readonly = true;
         let output = render_ptc_typescript_sdk(&[contract]);
 
-        assert!(output.contains("export type ToolArgsMap"));
-        assert!(output.contains("\"tool.with-dash\": Record<string, never>;"));
-        assert!(output.contains("\"tool.with-dash\": string;"));
-        assert!(output.contains("Promise<ToolOutputMap[\"tool.with-dash\"]>"));
+        assert!(output.contains("declare const tools:"));
+        assert!(
+            output.contains("\"tool.with-dash\"(args: Record<string, never>): Promise<string>;")
+        );
+        assert!(!output.contains("export type ToolArgsMap"));
     }
 
     #[test]
@@ -1052,6 +1471,7 @@ mod tests {
             "Ask the user a concise question when you need confirmation.",
             json!({
                 "type": "object",
+                "x-property-order": ["questions", "timeout_ms"],
                 "properties": {
                     "questions": {
                         "type": "array",
@@ -1071,21 +1491,19 @@ mod tests {
 
         let output = render_ptc_typescript_sdk(&[contract]);
         assert!(output.contains(
-            "  /** Ask the user a concise question when you need confirmation. */\n  ask_user_question:"
-        ));
-        assert!(output.contains(
-            "    /** Questions to ask the user before continuing. */\n    questions: Array<string>;"
+            "// Ask the user a concise question when you need confirmation.\ndeclare function ask_user_question("
         ));
         assert!(output
-            .contains("    /** Optional deadline in milliseconds. */\n    timeout_ms?: number;"));
+            .contains("  questions: string[]; // Questions to ask the user before continuing."));
+        assert!(output.contains("  timeout_ms?: number; // Optional deadline in milliseconds."));
         assert_eq!(
             output
-                .matches("/** Ask the user a concise question when you need confirmation. */")
+                .matches("// Ask the user a concise question when you need confirmation.")
                 .count(),
             1
         );
-        assert!(output.contains("  ask_user_question: string;"));
-        assert!(output.contains("  ask_user_question(args: ToolArgsMap[\"ask_user_question\"]):"));
+        assert!(output.contains("): Promise<string>;"));
+        assert!(!output.contains("type JsonValue"));
     }
 
     #[test]
@@ -1099,34 +1517,24 @@ mod tests {
         contract.is_deferred = true;
 
         let output = render_ptc_typescript_sdk(&[contract]);
-        assert!(output.contains("WebFetch: Record<string, unknown>;"));
-        assert!(output.contains("WebFetch: unknown;"));
-        assert!(output.contains("getToolSpec(name: string)"));
+        assert!(output.contains("// - WebFetch: Fetch a web page."));
+        assert!(output.contains("declare function searchTools(query: string, max?: number)"));
+        assert!(output.contains("declare function getToolSpec(name: string)"));
         assert!(output.contains("Promise<{ language: string; sdk_source: string }>"));
         assert!(!output.contains("typescript_sdk"));
         assert!(!output.contains("input_schema: unknown"));
-        assert!(output.contains("callTool(name: string, args: Record<string, unknown>)"));
+        assert!(output
+            .contains("declare function callTool(name: string, args: Record<string, unknown>)"));
         assert!(!output.contains("url: string"));
-        assert!(!output.contains("Deferred tool workflow:"));
-        assert!(
-            !output.contains("Call tools.getToolSpec(\"tool_name\") before choosing arguments.")
-        );
-        assert!(output.contains(
-            "Deferred tool: load its definition with tools.getToolSpec(\"WebFetch\") first"
-        ));
-        assert!(output.contains(
-            "Deferred tool placeholder. Load its schema with tools.getToolSpec and execute with tools.callTool"
-        ));
 
         let guide = render_ptc_tool_calling_guide_with_options(&output, true);
-        assert!(guide.contains("For deferred tools:"));
-        assert!(
-            guide.contains("Call `tools.getToolSpec(\"tool_name\")` before choosing arguments.")
-        );
-        assert!(guide.contains("Read the returned `sdk_source`"));
+        assert!(guide.contains("# Tool Calling Guide (Code Mode)"));
+        assert!(guide.contains("getToolSpec(\"tool_name\")"));
+        assert!(guide.contains("searchTools(query)"));
+        assert!(guide.contains("Read `sdk_source`") || guide.contains("read `sdk_source`"));
         assert!(!guide.contains("typescript_sdk"));
-        assert!(guide.contains("Call `tools.callTool(\"tool_name\", args)`"));
-        assert!(guide.contains("Do not infer deferred tool arguments"));
+        assert!(guide.contains("callTool(\"tool_name\", args)"));
+        assert!(guide.contains("never guess deferred arguments"));
     }
 
     #[test]
@@ -1139,11 +1547,10 @@ mod tests {
         );
 
         let output = render_ptc_loaded_tool_typescript_sdk(&contract);
-        assert!(!output.contains("PtcToolCallError"));
-        assert!(!output.contains("Deferred tool workflow:"));
+        assert!(!output.contains("type JsonValue"));
         assert!(!output.contains("getToolSpec(name: string)"));
         assert!(output.contains("callTool(name: string, args: Record<string, unknown>)"));
-        assert!(output.contains("Invoke it with tools.callTool(\"WebFetch\", args)."));
+        assert!(output.contains("Invoke with callTool(\"WebFetch\", args)"));
         assert!(output.contains("url?: string"));
         assert!(output.contains("content?: string"));
     }
@@ -1151,12 +1558,13 @@ mod tests {
     #[test]
     fn sdk_can_omit_deferred_tool_apis_when_loading_is_disabled() {
         let output = render_ptc_typescript_sdk_with_options(&[], false);
+        assert!(!output.contains("searchTools(query: string"));
         assert!(!output.contains("getToolSpec(name: string)"));
         assert!(!output.contains("callTool(name: string, args: Record<string, unknown>)"));
 
         let guide = render_ptc_tool_calling_guide_with_options(&output, false);
-        assert!(guide.contains("The binding includes direct tool signatures."));
-        assert!(!guide.contains("deferred tools"));
+        assert!(guide.contains("# Tool Calling Guide (Code Mode)"));
+        assert!(!guide.contains("deferred"));
     }
 
     #[test]
@@ -1273,21 +1681,22 @@ mod tests {
         assert_eq!(schema["required"], json!(["code"]));
         assert_eq!(schema["properties"]["code"]["type"], "string");
         let description = ptc_run_code_description();
-        assert!(description.contains("TypeScript program"));
-        assert!(description.contains("provided `tools` binding"));
-        assert!(description.contains("compact JSON value"));
+        assert!(description.contains("JavaScript/TypeScript"));
+        assert!(description.contains("persistent session VM"));
+        assert!(description.contains("Promise.all"));
         assert!(!description.contains("Tool Calling Guide"));
         assert!(!description.contains("permission"));
         assert!(!description.contains("remote-routing"));
         assert!(
-            render_ptc_tool_calling_guide("export type ToolArgsMap = {};").contains("ToolArgsMap")
+            render_ptc_tool_calling_guide("declare function Read(args: {}): Promise<string>;")
+                .contains("declare function Read")
         );
     }
 
     #[test]
     fn python_run_code_contract_rejects_typescript_syntax() {
         let description = ptc_run_code_description_for_language(PtcLanguage::Python);
-        assert!(description.contains("Do not emit TypeScript/JavaScript"));
+        assert!(description.contains("Python syntax only"));
         assert!(description.contains("`const`, `let`, `Promise`, or `=>`"));
 
         let schema = ptc_run_code_input_schema_for_language(PtcLanguage::Python);

@@ -115,13 +115,14 @@ pub(crate) fn resolve_reasoning_rule(
             ReasoningRule::Claude(anthropic_thinking_capability(&model))
         }
         ReasoningApiFormat::Gemini => {
-            if model.starts_with("gemini-3-") || model.starts_with("gemini-3.1-") {
+            let normalized_model = strip_model_provider_prefix(&model);
+            if parse_gemini_major_version(&normalized_model).is_some_and(|major| major >= 3) {
                 ReasoningRule::Gemini3 {
-                    minimal: gemini_supports_minimal_thinking_level(&model),
+                    minimal: gemini_supports_minimal_thinking_level(&normalized_model),
                 }
-            } else if model.starts_with("gemini-2.5-") {
+            } else if normalized_model.starts_with("gemini-2.5-") {
                 ReasoningRule::Gemini25 {
-                    flash: model.starts_with("gemini-2.5-flash"),
+                    flash: normalized_model.starts_with("gemini-2.5-flash"),
                 }
             } else {
                 ReasoningRule::FormatFallback
@@ -232,11 +233,12 @@ pub(crate) fn is_responses_endpoint(base_url: &str) -> bool {
 }
 
 pub(crate) fn anthropic_thinking_capability(model_name: &str) -> AnthropicThinkingCapability {
-    if model_name.starts_with("claude-mythos") || model_name.starts_with("claude-fable") {
+    let lower = strip_model_provider_prefix(model_name);
+    if lower.starts_with("claude-mythos") || lower.starts_with("claude-fable") {
         return AnthropicThinkingCapability::AdaptiveDefaultNoDisabled;
     }
 
-    if let Some(version) = parse_claude_model_version(model_name, "opus") {
+    if let Some(version) = parse_claude_model_version(&lower, "opus") {
         if version.major > 4 || (version.major == 4 && version.minor >= 7) {
             return AnthropicThinkingCapability::AdaptiveOnly;
         }
@@ -248,7 +250,7 @@ pub(crate) fn anthropic_thinking_capability(model_name: &str) -> AnthropicThinki
         }
     }
 
-    if let Some(version) = parse_claude_model_version(model_name, "sonnet") {
+    if let Some(version) = parse_claude_model_version(&lower, "sonnet") {
         if version.major > 4 || (version.major == 4 && version.minor >= 7) {
             return AnthropicThinkingCapability::AdaptiveOnly;
         }
@@ -257,7 +259,7 @@ pub(crate) fn anthropic_thinking_capability(model_name: &str) -> AnthropicThinki
         }
     }
 
-    if let Some(version) = parse_claude_model_version(model_name, "haiku") {
+    if let Some(version) = parse_claude_model_version(&lower, "haiku") {
         if version.major > 4 || (version.major == 4 && version.minor >= 7) {
             return AnthropicThinkingCapability::AdaptiveOnly;
         }
@@ -272,12 +274,36 @@ struct ClaudeModelVersion {
     minor: u32,
 }
 
+fn strip_model_provider_prefix(model_name: &str) -> String {
+    let lower = model_name.trim().to_ascii_lowercase();
+    lower
+        .rsplit_once('/')
+        .map(|(_, tail)| tail.to_string())
+        .unwrap_or(lower)
+}
+
+fn is_model_date_stamp(token: &str) -> bool {
+    token.len() == 8 && token.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn parse_claude_model_version(model_name: &str, family: &str) -> Option<ClaudeModelVersion> {
+    let lower = strip_model_provider_prefix(model_name);
     let prefix = format!("claude-{family}-");
-    let rest = model_name.strip_prefix(&prefix)?;
+    let rest = lower.strip_prefix(&prefix)?;
     let mut parts = rest.split('-');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+    let first = parts.next()?;
+    if let Some((maj_str, min_str)) = first.split_once('.') {
+        let major = maj_str.parse().ok()?;
+        let minor = min_str.parse().ok().unwrap_or(0);
+        return Some(ClaudeModelVersion { major, minor });
+    }
+    let major = first.parse().ok()?;
+    let minor = parts
+        .next()
+        .filter(|part| !is_model_date_stamp(part))
+        .and_then(|part| part.parse::<u32>().ok())
+        .filter(|value| *value < 100)
+        .unwrap_or(0);
     Some(ClaudeModelVersion { major, minor })
 }
 
@@ -350,21 +376,40 @@ pub(crate) fn is_siliconflow_effort_model(model_name: &str) -> bool {
     model.contains("deepseek-v4") || model.contains("glm-5.2") || model.contains("glm-5-2")
 }
 
+pub(crate) fn parse_gemini_major_version(model_name: &str) -> Option<u32> {
+    let model = strip_model_provider_prefix(model_name);
+    let rest = model.strip_prefix("gemini-")?;
+    let rest = rest.strip_prefix("live-").unwrap_or(rest);
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
 pub(crate) fn gemini_supports_minimal_thinking_level(model_name: &str) -> bool {
-    let model = model_name.trim().to_ascii_lowercase();
-    model.starts_with("gemini-3.1-") && !model.contains("pro")
+    let model = strip_model_provider_prefix(model_name);
+    match parse_gemini_major_version(&model) {
+        Some(3) => !model.contains("pro"),
+        Some(major) if major >= 4 => model.contains("flash") || model.contains("lite"),
+        _ => false,
+    }
 }
 
 pub(crate) fn normalize_gemini_reasoning_effort(
     model_name: &str,
     effort: &str,
 ) -> Option<&'static str> {
+    let model = strip_model_provider_prefix(model_name);
+    let major = parse_gemini_major_version(&model);
+    let is_gemini_30_pro = model.starts_with("gemini-3-pro");
+    let supports_xhigh = major.is_some_and(|v| v >= 4);
     match effort.trim().to_ascii_lowercase().as_str() {
-        "minimal" if gemini_supports_minimal_thinking_level(model_name) => Some("MINIMAL"),
+        "minimal" if gemini_supports_minimal_thinking_level(&model) => Some("MINIMAL"),
         "minimal" => Some("LOW"),
         "low" => Some("LOW"),
+        "medium" if is_gemini_30_pro => Some("HIGH"),
         "medium" => Some("MEDIUM"),
-        "high" | "xhigh" | "max" => Some("HIGH"),
+        "high" => Some("HIGH"),
+        "xhigh" | "max" if supports_xhigh => Some("XHIGH"),
+        "xhigh" | "max" => Some("HIGH"),
         "" | "none" => None,
         _ => None,
     }
@@ -564,10 +609,16 @@ pub(crate) fn compile_format_fallback(
             Ok(true)
         }
         (ReasoningApiFormat::OpenAiResponses, ReasoningPresetAction::Toggle { enabled }) => {
-            request_body["reasoning"] = serde_json::json!({
-                "effort": if *enabled { "medium" } else { "none" },
-                "summary": "auto"
-            });
+            request_body["reasoning"] = if *enabled {
+                serde_json::json!({
+                    "effort": "medium",
+                    "summary": "auto"
+                })
+            } else {
+                serde_json::json!({
+                    "effort": "none"
+                })
+            };
             Ok(true)
         }
         (ReasoningApiFormat::OpenAiResponses, ReasoningPresetAction::BudgetTokens { .. }) => {
@@ -579,7 +630,7 @@ pub(crate) fn compile_format_fallback(
                 return Err(anyhow!("Anthropic reasoning effort must not be empty"));
             }
             request_body["thinking"] = serde_json::json!({ "type": "adaptive" });
-            request_body["output_config"] = serde_json::json!({ "effort": value });
+            set_anthropic_output_effort(request_body, value);
             Ok(true)
         }
         (ReasoningApiFormat::Anthropic, ReasoningPresetAction::Toggle { enabled: true }) => {
@@ -588,12 +639,16 @@ pub(crate) fn compile_format_fallback(
         }
         (ReasoningApiFormat::Anthropic, ReasoningPresetAction::Toggle { enabled: false }) => {
             request_body["thinking"] = serde_json::json!({ "type": "disabled" });
-            request_body
-                .as_object_mut()
-                .map(|body| body.remove("output_config"));
+            clear_anthropic_output_effort(request_body);
             Ok(true)
         }
         (ReasoningApiFormat::Anthropic, ReasoningPresetAction::BudgetTokens { value }) => {
+            if *value < 1024 {
+                return Err(anyhow!(
+                    "Anthropic reasoning budget {} must be at least 1024",
+                    value
+                ));
+            }
             if max_tokens.is_some_and(|limit| *value >= limit) {
                 return Err(anyhow!(
                     "Anthropic reasoning budget {} must be less than max_tokens {}",
@@ -605,9 +660,7 @@ pub(crate) fn compile_format_fallback(
                 "type": "enabled",
                 "budget_tokens": value
             });
-            request_body
-                .as_object_mut()
-                .map(|body| body.remove("output_config"));
+            clear_anthropic_output_effort(request_body);
             Ok(true)
         }
 
@@ -669,6 +722,29 @@ pub(crate) fn compile_format_fallback(
         (_, ReasoningPresetAction::RequestPatch { .. }) => {
             unreachable!("patches are compiled by shared code")
         }
+    }
+}
+
+pub(crate) fn set_anthropic_output_effort(request_body: &mut Value, effort: &str) {
+    if !request_body["output_config"].is_object() {
+        request_body["output_config"] = serde_json::json!({});
+    }
+    request_body["output_config"]["effort"] = Value::String(effort.to_string());
+}
+
+pub(crate) fn clear_anthropic_output_effort(request_body: &mut Value) {
+    let Some(body) = request_body.as_object_mut() else {
+        return;
+    };
+    let should_remove =
+        if let Some(output) = body.get_mut("output_config").and_then(Value::as_object_mut) {
+            output.remove("effort");
+            output.is_empty()
+        } else {
+            false
+        };
+    if should_remove {
+        body.remove("output_config");
     }
 }
 
@@ -832,5 +908,108 @@ mod tests {
             normalize_gemini_reasoning_effort("gemini-3.1-pro-preview", "minimal"),
             Some("LOW")
         );
+    }
+
+    #[test]
+    fn claude_version_parser_ignores_date_stamps_and_handles_prefixes() {
+        use super::anthropic_thinking_capability;
+        assert_eq!(
+            anthropic_thinking_capability("claude-sonnet-4-20250514"),
+            AnthropicThinkingCapability::ManualOnly
+        );
+        assert_eq!(
+            anthropic_thinking_capability("claude-opus-4-20250514"),
+            AnthropicThinkingCapability::ManualOnly
+        );
+        assert_eq!(
+            anthropic_thinking_capability("claude-sonnet-4-5-20250929"),
+            AnthropicThinkingCapability::ManualOnly
+        );
+        assert_eq!(
+            anthropic_thinking_capability("claude-opus-4-5-20251101"),
+            AnthropicThinkingCapability::ManualEffort
+        );
+        assert_eq!(
+            anthropic_thinking_capability("anthropic/claude-opus-4-6"),
+            AnthropicThinkingCapability::AdaptivePreferred
+        );
+        assert_eq!(
+            anthropic_thinking_capability("claude-sonnet-4.6"),
+            AnthropicThinkingCapability::AdaptivePreferred
+        );
+        assert_eq!(
+            anthropic_thinking_capability("claude-opus-4.7"),
+            AnthropicThinkingCapability::AdaptiveOnly
+        );
+    }
+
+    #[test]
+    fn gemini_3_flash_supports_minimal_and_gemini_3_pro_maps_medium_to_high() {
+        assert_eq!(
+            resolve_reasoning_rule(
+                ReasoningApiFormat::Gemini,
+                "google",
+                "",
+                "gemini-3-flash-preview",
+            ),
+            ReasoningRule::Gemini3 { minimal: true }
+        );
+        assert_eq!(
+            normalize_gemini_reasoning_effort("gemini-3-flash-preview", "minimal"),
+            Some("MINIMAL")
+        );
+        assert_eq!(
+            normalize_gemini_reasoning_effort("gemini-3-pro-preview", "medium"),
+            Some("HIGH")
+        );
+        assert_eq!(
+            normalize_gemini_reasoning_effort("gemini-3.1-pro-preview", "medium"),
+            Some("MEDIUM")
+        );
+        assert_eq!(
+            resolve_reasoning_rule(
+                ReasoningApiFormat::Gemini,
+                "google",
+                "",
+                "google/gemini-3.5-flash",
+            ),
+            ReasoningRule::Gemini3 { minimal: true }
+        );
+        assert_eq!(
+            resolve_reasoning_rule(
+                ReasoningApiFormat::Gemini,
+                "google",
+                "",
+                "gemini-4-hydrogen",
+            ),
+            ReasoningRule::Gemini3 { minimal: false }
+        );
+        assert_eq!(
+            normalize_gemini_reasoning_effort("gemini-4-hydrogen", "xhigh"),
+            Some("XHIGH")
+        );
+        assert_eq!(
+            normalize_gemini_reasoning_effort("gemini-4-hydrogen", "minimal"),
+            Some("LOW")
+        );
+        assert_eq!(
+            normalize_gemini_reasoning_effort("gemini-3.5-flash", "xhigh"),
+            Some("HIGH")
+        );
+    }
+
+    #[test]
+    fn openai_responses_toggle_false_fallback_omits_reasoning_summary() {
+        let mut body = serde_json::json!({ "model": "gpt-5.2" });
+        let applied = compile_format_fallback(
+            ReasoningApiFormat::OpenAiResponses,
+            &ReasoningPresetAction::Toggle { enabled: false },
+            &mut body,
+            None,
+        )
+        .expect("fallback compiles");
+        assert!(applied);
+        assert_eq!(body["reasoning"], serde_json::json!({ "effort": "none" }));
+        assert!(body["reasoning"].get("summary").is_none());
     }
 }

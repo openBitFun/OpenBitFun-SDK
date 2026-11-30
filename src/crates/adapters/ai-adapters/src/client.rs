@@ -27,7 +27,7 @@ use crate::types::*;
 use anyhow::Result;
 use format::ApiFormat;
 use log::warn;
-use openbitfun_core_types::errors::AiProviderError;
+use openbitfun_core_types::errors::{AiProviderError, ErrorCategory};
 use reqwest::Client;
 use std::time::Duration;
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
@@ -382,7 +382,10 @@ impl AIClient {
         extra_body: Option<serde_json::Value>,
         trace: Option<ModelExchangeTraceConfig>,
     ) -> Result<StreamResponse> {
-        self.send_message_stream_with_extra_body_and_max_attempts(
+        let messages = self
+            .prepare_message_inputs(messages, tools.as_deref(), None, extra_body.as_ref())
+            .await?;
+        self.send_prepared_message_stream(
             messages,
             tools,
             extra_body,
@@ -418,15 +421,16 @@ impl AIClient {
         trace: Option<ModelExchangeTraceConfig>,
     ) -> Result<StreamResponse> {
         let custom_body = self.config.custom_request_body.clone();
-        self.send_message_stream_with_extra_body_and_max_attempts(
-            messages,
-            tools,
-            custom_body,
-            1,
-            trace,
-            request_context,
-        )
-        .await
+        let messages = self
+            .prepare_message_inputs(
+                messages,
+                tools.as_deref(),
+                request_context.as_ref(),
+                custom_body.as_ref(),
+            )
+            .await?;
+        self.send_prepared_message_stream(messages, tools, custom_body, 1, trace, request_context)
+            .await
     }
 
     pub async fn send_message(
@@ -540,9 +544,17 @@ impl AIClient {
     ) -> Result<GeminiResponse> {
         let request_context =
             crate::providers::shared::prepare_request_context(self, request_context);
+        let messages = self
+            .prepare_message_inputs(
+                messages,
+                tools.as_deref(),
+                request_context.as_ref(),
+                extra_body.as_ref(),
+            )
+            .await?;
         for attempt in 0..max_attempts {
             let stream_response = match self
-                .send_message_stream_with_extra_body_and_max_attempts(
+                .send_prepared_message_stream(
                     messages.clone(),
                     tools.clone(),
                     extra_body.clone(),
@@ -557,7 +569,9 @@ impl AIClient {
                     if attempt == max_attempts - 1
                         || error
                             .downcast_ref::<AiProviderError>()
-                            .is_some_and(|error| error.delivery_uncertain)
+                            .is_some_and(|error| {
+                                error.delivery_uncertain || error.http_status == Some(413)
+                            })
                     {
                         return Err(error);
                     }
@@ -591,7 +605,9 @@ impl AIClient {
                     if attempt == max_attempts - 1
                         || error
                             .downcast_ref::<AiProviderError>()
-                            .is_some_and(|error| error.delivery_uncertain)
+                            .is_some_and(|error| {
+                                error.delivery_uncertain || error.http_status == Some(413)
+                            })
                     {
                         return Err(error);
                     }
@@ -611,7 +627,68 @@ impl AIClient {
         unreachable!("send_message retry loop always returns")
     }
 
-    async fn send_message_stream_with_extra_body_and_max_attempts(
+    async fn prepare_message_inputs(
+        &self,
+        messages: Vec<Message>,
+        tools: Option<&[ToolDefinition]>,
+        request_context: Option<&ModelRequestContext>,
+        extra_body: Option<&serde_json::Value>,
+    ) -> Result<Vec<Message>> {
+        // A model of another device: the owner applies its own request
+        // policy (images, extra body, retries) to the round.
+        if ApiFormat::parse(&self.config.format)? == ApiFormat::Relay {
+            let _ = (tools, request_context, extra_body);
+            return Ok(messages);
+        }
+        // Project only the outgoing copy, against the actual selected client.
+        responses_websocket::validate(self)?;
+        // Account/channel failover and direct analysis calls share this boundary.
+        let messages = image_budget::project(
+            messages,
+            self.config.max_images_per_request,
+            request_context.and_then(|context| context.image_turn_start),
+            ApiFormat::parse(&self.config.format)?,
+            request_context.map_or_else(
+                || tools.is_none_or(<[_]>::is_empty),
+                |context| context.retain_latest_user_image,
+            ),
+        )?;
+        image_budget::validate_extra_body(self.config.max_images_per_request, extra_body)?;
+        #[cfg(feature = "vision-input")]
+        let replaced = image_budget::context::validate_override(
+            self,
+            &messages,
+            tools,
+            request_context,
+            extra_body,
+        )?;
+        #[cfg(feature = "vision-input")]
+        let messages = if !replaced
+            && messages
+                .iter()
+                .any(image_budget::context::may_contain_images)
+        {
+            let budget = image_budget::context::Budget::for_request(
+                self,
+                tools,
+                request_context,
+                extra_body,
+            )?;
+            // Decoding and resampling a large screenshot can occupy a CPU for
+            // a full scheduling slice. Keep it off the async transport worker.
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let mut messages = messages;
+                image_budget::context::apply(&mut messages, budget)?;
+                Ok(messages)
+            })
+            .await??
+        } else {
+            messages
+        };
+        Ok(messages)
+    }
+
+    async fn send_prepared_message_stream(
         &self,
         messages: Vec<Message>,
         tools: Option<Vec<ToolDefinition>>,
@@ -620,17 +697,72 @@ impl AIClient {
         trace: Option<ModelExchangeTraceConfig>,
         request_context: Option<ModelRequestContext>,
     ) -> Result<StreamResponse> {
-        // A model of another device: the owner applies its own request
-        // policy (images, extra body, retries) to the round.
         if ApiFormat::parse(&self.config.format)? == ApiFormat::Relay {
             let _ = (extra_body, max_tries, trace, request_context);
             return relay_transport::send_stream(self, messages, tools).await;
         }
-        // Project only the outgoing copy, against the actual selected client.
-        responses_websocket::validate(self)?;
-        // Account/channel failover and direct analysis calls share this boundary.
-        let messages = image_budget::project(messages, self.config.max_images_per_request)?;
-        image_budget::validate_extra_body(self.config.max_images_per_request, extra_body.as_ref())?;
+        let can_reduce_batch = extra_body.as_ref().is_none_or(|body| {
+            ["messages", "input", "contents"]
+                .iter()
+                .all(|key| body.get(key).is_none())
+        });
+        let Some(smaller) = can_reduce_batch
+            .then(|| image_budget::smaller_tool_batch(&messages))
+            .flatten()
+        else {
+            return self
+                .send_wire_message_stream(
+                    messages,
+                    tools,
+                    extra_body,
+                    max_tries,
+                    trace,
+                    request_context,
+                )
+                .await;
+        };
+        let outcome = self
+            .send_wire_message_stream(
+                messages,
+                tools.clone(),
+                extra_body.clone(),
+                max_tries,
+                trace.clone(),
+                request_context.clone(),
+            )
+            .await;
+        if let Err(error) = &outcome {
+            if error
+                .downcast_ref::<AiProviderError>()
+                .is_some_and(|error| {
+                    error.http_status == Some(413)
+                        && error.category == ErrorCategory::InvalidRequest
+                        && !error.delivery_uncertain
+                })
+            {
+                // Only a confirmed byte-limit rejection is safe to resend. This
+                // retry changes the body and retains the tool-call protocol.
+                return self
+                    .send_wire_message_stream(smaller, tools, extra_body, 1, trace, request_context)
+                    .await;
+            }
+        }
+        outcome
+    }
+
+    async fn send_wire_message_stream(
+        &self,
+        messages: Vec<Message>,
+        tools: Option<Vec<ToolDefinition>>,
+        extra_body: Option<serde_json::Value>,
+        max_tries: usize,
+        trace: Option<ModelExchangeTraceConfig>,
+        request_context: Option<ModelRequestContext>,
+    ) -> Result<StreamResponse> {
+        if ApiFormat::parse(&self.config.format)? == ApiFormat::Relay {
+            let _ = (extra_body, max_tries, trace, request_context);
+            return relay_transport::send_stream(self, messages, tools).await;
+        }
         match ApiFormat::parse(&self.config.format)? {
             ApiFormat::OpenAIChat => {
                 openai::chat::send_stream(
@@ -682,7 +814,13 @@ impl AIClient {
             }
             ApiFormat::GeminiCodeAssist => {
                 gemini::code_assist::send_stream(
-                    self, messages, tools, extra_body, max_tries, trace,
+                    self,
+                    messages,
+                    tools,
+                    extra_body,
+                    max_tries,
+                    trace,
+                    request_context,
                 )
                 .await
             }
@@ -966,6 +1104,7 @@ mod tests {
                 "type": "object",
                 "properties": { "summary": { "type": "string" } }
             })),
+            ..Default::default()
         }
     }
 
@@ -975,6 +1114,7 @@ mod tests {
             conversation_scope: None,
             prompt_cache_route_key: Some("lineage-1".to_string()),
             output_schema: None,
+            ..Default::default()
         };
         let official = openai::chat::build_request_body_with_context(
             &make_test_client("openai", None),
@@ -2969,6 +3109,54 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
+    #[tokio::test]
+    async fn oversized_http_body_reaches_the_caller_without_a_retry() {
+        use axum::http::StatusCode;
+        use openbitfun_core_types::errors::{AiProviderError, ErrorCategory};
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&attempts);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+                async {
+                    (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "<html><title>413 Request Entity Too Large</title></html>",
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = make_test_client("openai", None);
+        client.config.request_url =
+            format!("http://{}/chat/completions", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let messages = vec![crate::types::Message::user(
+            "Inspect the attachment.".into(),
+        )];
+
+        let streamed = client
+            .send_message_stream(messages.clone(), None, None)
+            .await
+            .err()
+            .unwrap();
+        let aggregated = client.send_message(messages, None).await.err().unwrap();
+        server.abort();
+
+        for error in [streamed, aggregated] {
+            let detail = error.downcast_ref::<AiProviderError>().unwrap();
+            assert_eq!(detail.http_status, Some(413));
+            assert_eq!(detail.category, ErrorCategory::InvalidRequest);
+            assert!(detail.message.contains("Crop images"));
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "one HTTP request per call"
+        );
+    }
+
     #[test]
     fn aggregated_retry_delay_grows_beyond_previous_four_second_cap() {
         assert_eq!(send_message_retry_delay_ms(0, "connection reset"), 500);
@@ -2989,5 +3177,628 @@ mod tests {
             16_000
         );
         assert_eq!(send_message_retry_delay_ms(5, "too many requests"), 60_000);
+    }
+
+    #[tokio::test]
+    async fn end_to_end_wire_audit_all_four_api_formats_kv_cache_and_multimodal() {
+        use crate::types::Message;
+        use axum::http::header::CONTENT_TYPE;
+        use axum::response::IntoResponse;
+        use futures::StreamExt;
+        use std::sync::Mutex;
+
+        fn tool_msg(call_id: &str, content: &str) -> Message {
+            Message {
+                role: "tool".into(),
+                content: Some(content.into()),
+                reasoning_content: None,
+                thinking_signature: None,
+                tool_calls: None,
+                tool_call_id: Some(call_id.into()),
+                name: Some("ConfigureCache".into()),
+                is_error: None,
+                tool_image_attachments: None,
+                model_response_replay: None,
+            }
+        }
+
+        async fn spawn_capture_server(
+            sse_bodies: Vec<&'static str>,
+        ) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+            let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+            let idx = Arc::new(AtomicUsize::new(0));
+            let captured_ref = Arc::clone(&captured);
+            let bodies = Arc::new(sse_bodies);
+            let app = Router::new().fallback(post(move |body: String| {
+                let captured_ref = Arc::clone(&captured_ref);
+                let idx = Arc::clone(&idx);
+                let bodies = Arc::clone(&bodies);
+                async move {
+                    captured_ref.lock().unwrap().push(body);
+                    let i = idx.fetch_add(1, Ordering::SeqCst);
+                    let payload = bodies[i.min(bodies.len() - 1)];
+                    ([(CONTENT_TYPE, "text/event-stream")], payload).into_response()
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (base, captured, task)
+        }
+
+        // Valid 1x1 transparent PNG in base64 (passes vision-input dimension parser).
+        const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        let ordered_tools = vec![
+            ToolDefinition {
+                name: "ConfigureCache".to_string(),
+                description: "Configure cache rules".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "x-property-order": ["path", "cache_control"],
+                    "properties": {
+                        "cache_control": { "type": "string" },
+                        "path": { "type": "string", "format": "uri" }
+                    },
+                    "required": ["path"]
+                }),
+            },
+            ToolDefinition {
+                name: "WebSearch".to_string(),
+                description: "Custom web search".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "num_results": { "type": "integer" }
+                    },
+                    "required": ["query"]
+                }),
+            },
+        ];
+        let output_schema = json!({
+            "type": "object",
+            "x-property-order": ["summary", "alpha"],
+            "properties": {
+                "alpha": { "type": "string" },
+                "summary": { "type": "string" }
+            },
+            "required": ["summary", "alpha"],
+            "additionalProperties": false
+        });
+        let long_cache_key = format!("session-prefix-{}", "k".repeat(72));
+        let base_ctx = ModelRequestContext {
+            prompt_cache_route_key: Some(long_cache_key.clone()),
+            output_schema: Some(output_schema.clone()),
+            ..Default::default()
+        };
+
+        let multimodal_user = Message::user(
+            json!([
+                { "type": "text", "text": "Inspect these assets" },
+                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{TINY_PNG_B64}") } },
+                { "type": "document", "title": "brief.pdf", "source": { "type": "base64", "media_type": "application/pdf", "data": "JVBERi0=" } },
+                { "type": "input_audio", "input_audio": { "data": "UklGRg==", "format": "wav" } },
+                { "type": "video_url", "video_url": { "url": "https://example.com/demo.mp4" } }
+            ])
+            .to_string(),
+        );
+
+        // 1. OpenAI Chat Completions
+        {
+            let sse = concat!(
+                "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-5.2-2026-01\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"ConfigureCache\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-5.2-2026-01\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":80,\"total_tokens\":1080,\"prompt_tokens_details\":{\"cached_tokens\":800},\"completion_tokens_details\":{\"reasoning_tokens\":30}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let (base, captured, server) = spawn_capture_server(vec![sse, sse]).await;
+            let mut client = make_test_client("openai", None);
+            client.config.request_url = format!("{base}/v1/chat/completions");
+            client.config.base_url = format!("{base}/v1");
+
+            let turn1_msgs = vec![
+                Message::system("Stable system prompt".into()),
+                multimodal_user.clone(),
+            ];
+            let mut stream1 = client
+                .send_message_stream_once_with_request_context(
+                    turn1_msgs,
+                    Some(ordered_tools.clone()),
+                    Some(base_ctx.clone()),
+                    None,
+                )
+                .await
+                .expect("openai chat turn 1");
+            let mut events1 = Vec::new();
+            while let Some(item) = stream1.stream.next().await {
+                events1.push(item.expect("chat event"));
+            }
+            assert!(events1
+                .iter()
+                .any(|e| e.response_model.as_deref() == Some("gpt-5.2-2026-01")));
+            assert!(events1.iter().any(|e| e
+                .usage
+                .as_ref()
+                .is_some_and(|u| u.cached_content_token_count == Some(800)
+                    && u.reasoning_token_count == Some(30))));
+
+            // Turn 1 vs Turn 2 prefix stability on text history (plus Turn 1 multimodal check)
+            let kv_turn1 = vec![
+                Message::system("Stable system prompt".into()),
+                Message::user("Turn 1 prompt".into()),
+            ];
+            let mut s_kv1 = client
+                .send_message_stream_once_with_request_context(
+                    kv_turn1.clone(),
+                    Some(ordered_tools.clone()),
+                    Some(base_ctx.clone()),
+                    None,
+                )
+                .await
+                .unwrap();
+            while let Some(item) = s_kv1.stream.next().await {
+                item.unwrap();
+            }
+            let mut kv_turn2 = kv_turn1;
+            kv_turn2.push(Message::assistant_with_tools(vec![
+                crate::types::ToolCall {
+                    id: "call_1".into(),
+                    name: "ConfigureCache".into(),
+                    arguments: json!({"path": "/tmp"}),
+                    raw_arguments: None,
+                },
+            ]));
+            kv_turn2.push(tool_msg("call_1", "ok"));
+            let mut s_kv2 = client
+                .send_message_stream_once_with_request_context(
+                    kv_turn2,
+                    Some(ordered_tools.clone()),
+                    Some(base_ctx.clone()),
+                    None,
+                )
+                .await
+                .unwrap();
+            while let Some(item) = s_kv2.stream.next().await {
+                item.unwrap();
+            }
+            server.abort();
+
+            let raw_reqs = captured.lock().unwrap();
+            let raw_mm = &raw_reqs[0];
+            assert!(!raw_mm.contains("x-property-order"));
+            assert!(raw_mm.find("\"path\"").unwrap() < raw_mm.find("\"cache_control\"").unwrap());
+            assert!(raw_mm.find("\"summary\"").unwrap() < raw_mm.find("\"alpha\"").unwrap());
+            let mm_json: serde_json::Value = serde_json::from_str(raw_mm).unwrap();
+            // Non-official Chat endpoints omit prompt_cache_key to avoid 400 on strict gateways.
+            assert!(mm_json.get("prompt_cache_key").is_none());
+            assert_eq!(mm_json["messages"][1]["content"][1]["type"], "image_url");
+            assert_eq!(mm_json["messages"][1]["content"][2]["type"], "file");
+            assert_eq!(mm_json["messages"][1]["content"][3]["type"], "input_audio");
+            assert_eq!(mm_json["messages"][1]["content"][4]["type"], "text");
+
+            let r1: serde_json::Value = serde_json::from_str(&raw_reqs[1]).unwrap();
+            let r2: serde_json::Value = serde_json::from_str(&raw_reqs[2]).unwrap();
+            assert_eq!(r1["tools"], r2["tools"]);
+            assert_eq!(r1["messages"][0], r2["messages"][0]);
+            assert_eq!(r1["messages"][1], r2["messages"][1]);
+        }
+
+        // 2. OpenAI Responses API
+        {
+            let sse = concat!(
+                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.2\"}}\n\n",
+                "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_empty\",\"name\":\"ConfigureCache\",\"arguments\":\"{}\"}}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.2\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_empty\",\"name\":\"ConfigureCache\",\"arguments\":\"{}\"}],\"usage\":{\"input_tokens\":500,\"input_tokens_details\":{\"cached_tokens\":400},\"output_tokens\":25,\"output_tokens_details\":{\"reasoning_tokens\":10},\"total_tokens\":525}}}\n\n"
+            );
+            let (base, captured, server) = spawn_capture_server(vec![sse, sse, sse]).await;
+            let mut client = make_test_client(
+                "responses",
+                Some(json!({
+                    "store": false,
+                    "reasoning": { "effort": "high" }
+                })),
+            );
+            client.config.request_url = format!("{base}/v1/responses");
+            client.config.base_url = format!("{base}/v1");
+
+            let mut s1 = client
+                .send_message_stream_once_with_request_context(
+                    vec![
+                        Message::system("Stable instructions".into()),
+                        multimodal_user.clone(),
+                    ],
+                    Some(ordered_tools.clone()),
+                    Some(base_ctx.clone()),
+                    None,
+                )
+                .await
+                .expect("responses turn 1");
+            let mut saw_empty_arg_call = false;
+            let mut saw_reasoning_tokens = false;
+            while let Some(item) = s1.stream.next().await {
+                let ev = item.expect("responses event");
+                if let Some(tc) = &ev.tool_call {
+                    if tc.name.as_deref() == Some("ConfigureCache")
+                        && tc.arguments.as_deref() == Some("{}")
+                    {
+                        saw_empty_arg_call = true;
+                    }
+                }
+                if ev
+                    .usage
+                    .as_ref()
+                    .is_some_and(|u| u.reasoning_token_count == Some(10))
+                {
+                    saw_reasoning_tokens = true;
+                }
+            }
+            assert!(
+                saw_empty_arg_call,
+                "parameterless function_call on output_item.done must not be dropped"
+            );
+            assert!(saw_reasoning_tokens);
+
+            let kv1 = vec![
+                Message::system("Stable instructions".into()),
+                Message::user("Turn 1".into()),
+            ];
+            let mut s2 = client
+                .send_message_stream_once_with_request_context(
+                    kv1.clone(),
+                    Some(ordered_tools.clone()),
+                    Some(base_ctx.clone()),
+                    None,
+                )
+                .await
+                .unwrap();
+            while let Some(item) = s2.stream.next().await {
+                item.unwrap();
+            }
+            let mut kv2 = kv1;
+            kv2.push(Message::assistant_with_tools(vec![
+                crate::types::ToolCall {
+                    id: "call_empty".into(),
+                    name: "ConfigureCache".into(),
+                    arguments: json!({}),
+                    raw_arguments: None,
+                },
+            ]));
+            kv2.push(tool_msg("call_empty", "ok"));
+            let mut s3 = client
+                .send_message_stream_once_with_request_context(
+                    kv2,
+                    Some(ordered_tools.clone()),
+                    Some(base_ctx.clone()),
+                    None,
+                )
+                .await
+                .unwrap();
+            while let Some(item) = s3.stream.next().await {
+                item.unwrap();
+            }
+            server.abort();
+
+            let raw_reqs = captured.lock().unwrap();
+            assert!(!raw_reqs[0].contains("x-property-order"));
+            let tools_slice = &raw_reqs[0][raw_reqs[0].find("\"tools\":").unwrap()..];
+            assert!(
+                tools_slice.find("\"path\"").unwrap()
+                    < tools_slice.find("\"cache_control\"").unwrap()
+            );
+            assert!(
+                raw_reqs[0].find("\"summary\"").unwrap() < raw_reqs[0].find("\"alpha\"").unwrap()
+            );
+            let mm: serde_json::Value = serde_json::from_str(&raw_reqs[0]).unwrap();
+            assert_eq!(mm["include"], json!(["reasoning.encrypted_content"]));
+            assert_eq!(mm["input"][0]["content"][1]["type"], "input_image");
+            assert_eq!(mm["input"][0]["content"][1]["detail"], "auto");
+            assert_eq!(mm["input"][0]["content"][2]["type"], "input_file");
+            assert_eq!(mm["input"][0]["content"][3]["type"], "input_text");
+            assert_eq!(mm["input"][0]["content"][4]["type"], "input_text");
+
+            let r1: serde_json::Value = serde_json::from_str(&raw_reqs[1]).unwrap();
+            let r2: serde_json::Value = serde_json::from_str(&raw_reqs[2]).unwrap();
+            assert_eq!(r1["instructions"], r2["instructions"]);
+            assert_eq!(r1["tools"], r2["tools"]);
+            assert_eq!(r1["prompt_cache_key"], r2["prompt_cache_key"]);
+            assert_eq!(r1["input"][0], r2["input"][0]);
+        }
+
+        // 3. Anthropic Messages API
+        {
+            let sse = concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6-20260201\",\"usage\":{\"input_tokens\":400,\"cache_read_input_tokens\":350,\"cache_creation_input_tokens\":50,\"output_tokens\":1}}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque-redacted\"}}\n\n",
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"part2\"}}\n\n",
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"ConfigureCache\",\"input\":{}}}\n\n",
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":20}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+            );
+            let (base, captured, server) = spawn_capture_server(vec![sse, sse]).await;
+            let mut client = make_test_client("anthropic", None);
+            client.config.model = "claude-sonnet-4-6".to_string();
+            client.config.request_url = format!("{base}/v1/messages");
+            client.config.base_url = format!("{base}/v1");
+
+            let mut s1 = client
+                .send_message_stream_once_with_request_context(
+                    vec![
+                        Message::system("Stable Claude system".into()),
+                        multimodal_user.clone(),
+                    ],
+                    Some(ordered_tools.clone()),
+                    Some(base_ctx.clone()),
+                    None,
+                )
+                .await
+                .expect("anthropic turn 1");
+            let mut saw_model = false;
+            let mut saw_joined_sig = false;
+            let mut saw_empty_tool_json = false;
+            let mut captured_replay = None;
+            while let Some(item) = s1.stream.next().await {
+                let ev = item.expect("anthropic event");
+                if ev.response_model.as_deref() == Some("claude-sonnet-4-6-20260201") {
+                    saw_model = true;
+                }
+                if ev.thinking_signature.as_deref() == Some("sig-part2") {
+                    saw_joined_sig = true;
+                }
+                if ev
+                    .tool_call
+                    .as_ref()
+                    .is_some_and(|tc| tc.arguments.as_deref() == Some("{}"))
+                {
+                    saw_empty_tool_json = true;
+                }
+                if let Some(replay) = ev.model_response_replay {
+                    captured_replay = Some(replay);
+                }
+            }
+            assert!(
+                saw_model,
+                "message_start.message.model must populate response_model"
+            );
+            assert!(
+                saw_joined_sig,
+                "multi-chunk signature_delta must concatenate"
+            );
+            assert!(
+                saw_empty_tool_json,
+                "parameterless tool_use must emit {{}} on block_stop"
+            );
+            let replay = captured_replay.expect("redacted_thinking replay captured");
+            let channel_fp = client.channel_replay_fingerprint();
+
+            let mut turn2 = vec![
+                Message::system("Stable Claude system".into()),
+                Message::user("Follow-up".into()),
+                Message {
+                    role: "assistant".into(),
+                    content: None,
+                    reasoning_content: Some("plan".into()),
+                    thinking_signature: Some("sig-part2".into()),
+                    tool_calls: Some(vec![crate::types::ToolCall {
+                        id: "toolu_1".into(),
+                        name: "ConfigureCache".into(),
+                        arguments: json!({}),
+                        raw_arguments: None,
+                    }]),
+                    tool_call_id: None,
+                    name: None,
+                    is_error: None,
+                    tool_image_attachments: None,
+                    model_response_replay: Some(openbitfun_core_types::ModelResponseReplay {
+                        protocol: replay.protocol,
+                        channel_origin: None,
+                        channel_fingerprint: Some(channel_fp),
+                        account_origin: None,
+                        items: replay.items,
+                    }),
+                },
+                tool_msg("toolu_1", "ok"),
+            ];
+            let mut s2 = client
+                .send_message_stream_once_with_request_context(
+                    std::mem::take(&mut turn2),
+                    Some(ordered_tools.clone()),
+                    Some(base_ctx.clone()),
+                    None,
+                )
+                .await
+                .unwrap();
+            while let Some(item) = s2.stream.next().await {
+                item.unwrap();
+            }
+            server.abort();
+
+            let raw_reqs = captured.lock().unwrap();
+            assert!(!raw_reqs[0].contains("x-property-order"));
+            let tools_slice = &raw_reqs[0][raw_reqs[0].find("\"tools\":").unwrap()..];
+            assert!(
+                tools_slice.find("\"path\"").unwrap()
+                    < tools_slice.find("\"cache_control\"").unwrap()
+            );
+            assert!(
+                raw_reqs[0].find("\"summary\"").unwrap() < raw_reqs[0].find("\"alpha\"").unwrap()
+            );
+            let r1: serde_json::Value = serde_json::from_str(&raw_reqs[0]).unwrap();
+            let r2: serde_json::Value = serde_json::from_str(&raw_reqs[1]).unwrap();
+            // Prompt cache breakpoints MUST be active despite `cache_control` property inside tool schema!
+            assert_eq!(r1["system"][0]["cache_control"]["type"], "ephemeral");
+            assert_eq!(r1["tools"], r2["tools"]);
+            assert_eq!(r1["system"], r2["system"]);
+            assert_eq!(r1["messages"][0]["content"][1]["type"], "image");
+            assert_eq!(r1["messages"][0]["content"][2]["type"], "document");
+            assert_eq!(r2["messages"][1]["content"][0]["type"], "redacted_thinking");
+            assert_eq!(r2["messages"][1]["content"][1]["signature"], "sig-part2");
+        }
+
+        // 4. Google Gemini API
+        {
+            let sse = concat!(
+                "data: {\"modelVersion\":\"gemini-3-pro-001\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"gem_call_1\",\"name\":\"ConfigureCache\",\"args\":{\"path\":\"/tmp\"}},\"thoughtSignature\":\"gem-sig-1\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":600,\"cachedContentTokenCount\":450,\"candidatesTokenCount\":20,\"thoughtsTokenCount\":15,\"totalTokenCount\":635}}\n\n"
+            );
+            let (base, captured, server) = spawn_capture_server(vec![sse, sse]).await;
+            let mut client = make_test_client("gemini", None);
+            client.config.model = "gemini-3-pro".to_string();
+            client.config.request_url =
+                format!("{base}/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse");
+            client.config.base_url = format!("{base}/v1beta");
+
+            let gemini_mm_user = Message::user(
+                json!([
+                    { "type": "text", "text": "Inspect video and pdf" },
+                    { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{TINY_PNG_B64}") } },
+                    { "type": "document", "source": { "type": "base64", "media_type": "application/pdf", "data": "JVBERi0=" } },
+                    { "type": "input_audio", "input_audio": { "data": "UklGRg==", "format": "wav" } },
+                    {
+                        "fileData": { "mimeType": "video/mp4", "fileUri": "https://generativelanguage.googleapis.com/v1beta/files/vid1" },
+                        "videoMetadata": { "startOffset": "0s", "endOffset": "5s" },
+                        "mediaResolution": { "level": "media_resolution_low" }
+                    }
+                ])
+                .to_string(),
+            );
+
+            let mut s1 = client
+                .send_message_stream_once_with_request_context(
+                    vec![
+                        Message::system("Stable Gemini system".into()),
+                        gemini_mm_user,
+                    ],
+                    Some(ordered_tools.clone()),
+                    Some(base_ctx.clone()),
+                    None,
+                )
+                .await
+                .expect("gemini turn 1");
+            let mut saw_model = false;
+            let mut saw_call_id = false;
+            let mut saw_cached = false;
+            while let Some(item) = s1.stream.next().await {
+                let ev = item.expect("gemini event");
+                if ev.response_model.as_deref() == Some("gemini-3-pro-001") {
+                    saw_model = true;
+                }
+                if ev
+                    .tool_call
+                    .as_ref()
+                    .is_some_and(|tc| tc.id.as_deref() == Some("gem_call_1"))
+                {
+                    saw_call_id = true;
+                }
+                if ev.usage.as_ref().is_some_and(|u| {
+                    u.cached_content_token_count == Some(450) && u.reasoning_token_count == Some(15)
+                }) {
+                    saw_cached = true;
+                }
+            }
+            assert!(saw_model);
+            assert!(saw_call_id);
+            assert!(saw_cached);
+
+            let turn2 = vec![
+                Message::system("Stable Gemini system".into()),
+                Message::user("Turn 1 text".into()),
+                Message {
+                    role: "assistant".into(),
+                    content: None,
+                    reasoning_content: None,
+                    thinking_signature: Some("gem-sig-1".into()),
+                    tool_calls: Some(vec![crate::types::ToolCall {
+                        id: "gem_call_1".into(),
+                        name: "ConfigureCache".into(),
+                        arguments: json!({"path": "/tmp"}),
+                        raw_arguments: None,
+                    }]),
+                    tool_call_id: None,
+                    name: None,
+                    is_error: None,
+                    tool_image_attachments: None,
+                    model_response_replay: None,
+                },
+                Message {
+                    role: "tool".into(),
+                    content: Some("ok".into()),
+                    reasoning_content: None,
+                    thinking_signature: None,
+                    tool_calls: None,
+                    tool_call_id: Some("gem_call_1".into()),
+                    name: None, // must be recovered from prior assistant call!
+                    is_error: None,
+                    tool_image_attachments: None,
+                    model_response_replay: None,
+                },
+            ];
+            let mut s2 = client
+                .send_message_stream_once_with_request_context(
+                    turn2,
+                    Some(ordered_tools.clone()),
+                    Some(base_ctx.clone()),
+                    None,
+                )
+                .await
+                .unwrap();
+            while let Some(item) = s2.stream.next().await {
+                item.unwrap();
+            }
+            server.abort();
+
+            let raw_reqs = captured.lock().unwrap();
+            assert!(!raw_reqs[0].contains("x-property-order"));
+            let tools_slice = &raw_reqs[0][raw_reqs[0].find("\"tools\":").unwrap()..];
+            assert!(
+                tools_slice.find("\"path\"").unwrap()
+                    < tools_slice.find("\"cache_control\"").unwrap()
+            );
+            assert!(
+                raw_reqs[0].find("\"summary\"").unwrap() < raw_reqs[0].find("\"alpha\"").unwrap()
+            );
+            let r1: serde_json::Value = serde_json::from_str(&raw_reqs[0]).unwrap();
+            let r2: serde_json::Value = serde_json::from_str(&raw_reqs[1]).unwrap();
+            assert_eq!(r1["systemInstruction"], r2["systemInstruction"]);
+            assert_eq!(r1["tools"], r2["tools"]);
+            // WebSearch kept its real schema (num_results) when mixed with custom tools
+            let decls = r1["tools"][0]["functionDeclarations"].as_array().unwrap();
+            let ws = decls.iter().find(|d| d["name"] == "WebSearch").unwrap();
+            assert!(ws["parameters"]["properties"].get("num_results").is_some());
+            // Unsupported format: "uri" was stripped on ConfigureCache.path
+            let cc = decls
+                .iter()
+                .find(|d| d["name"] == "ConfigureCache")
+                .unwrap();
+            assert!(cc["parameters"]["properties"]["path"]
+                .get("format")
+                .is_none());
+            // Multimodal parts preserved natively on Gemini
+            let parts = r1["contents"][0]["parts"].as_array().unwrap();
+            assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
+            assert_eq!(parts[2]["inlineData"]["mimeType"], "application/pdf");
+            assert_eq!(parts[3]["inlineData"]["mimeType"], "audio/wav");
+            assert_eq!(parts[4]["fileData"]["mimeType"], "video/mp4");
+            assert_eq!(parts[4]["videoMetadata"]["endOffset"], "5s");
+            assert_eq!(parts[4]["mediaResolution"]["level"], "media_resolution_low");
+            // Gemini 3 functionCall.id & functionResponse.id + recovered name
+            assert_eq!(
+                r2["contents"][1]["parts"][0]["functionCall"]["id"],
+                "gem_call_1"
+            );
+            assert_eq!(
+                r2["contents"][2]["parts"][0]["functionResponse"]["name"],
+                "ConfigureCache"
+            );
+            assert_eq!(
+                r2["contents"][2]["parts"][0]["functionResponse"]["id"],
+                "gem_call_1"
+            );
+        }
     }
 }

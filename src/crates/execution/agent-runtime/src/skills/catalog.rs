@@ -37,6 +37,10 @@ pub(super) const BUILTIN_SKILL_SPECS: &[BuiltinSkillSpec] = &[
         group: BuiltinSkillGroup::ComputerUse,
     },
     BuiltinSkillSpec {
+        dir_name: "im-send-message",
+        group: BuiltinSkillGroup::ComputerUse,
+    },
+    BuiltinSkillSpec {
         dir_name: "create-agent",
         group: BuiltinSkillGroup::Meta,
     },

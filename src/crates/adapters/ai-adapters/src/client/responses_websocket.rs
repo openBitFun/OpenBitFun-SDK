@@ -26,7 +26,7 @@ use tokio_tungstenite::{
 use tokio_util::sync::CancellationToken;
 
 type Socket = WebSocketStream<reqwest::Upgraded>;
-const IDLE_RETENTION: Duration = Duration::from_secs(60);
+const IDLE_RETENTION: Duration = Duration::from_secs(300);
 
 #[derive(Default, Debug)]
 pub(crate) struct Sessions(Mutex<HashMap<String, Entry>>);
@@ -153,9 +153,23 @@ fn websocket_body(mut body: Value) -> Result<Value> {
             "Responses WebSocket transport does not support background requests",
         ));
     }
-    fields
-        .entry("include")
-        .or_insert_with(|| serde_json::json!(["reasoning.encrypted_content"]));
+    match fields.get_mut("include") {
+        Some(Value::Array(items)) => {
+            if !items
+                .iter()
+                .any(|item| item.as_str() == Some("reasoning.encrypted_content"))
+            {
+                items.push(Value::String("reasoning.encrypted_content".into()));
+            }
+        }
+        None => {
+            fields.insert(
+                "include".into(),
+                serde_json::json!(["reasoning.encrypted_content"]),
+            );
+        }
+        _ => {}
+    }
     fields.remove("stream");
     fields.remove("background");
     fields.insert("type".into(), Value::String("response.create".into()));
@@ -173,14 +187,13 @@ fn comparable(mut value: Value) -> Value {
             }
             _ => {}
         }
-        // Providers can return reasoning.content: [] while canonical replay
-        // omits it. Normalize only that empty placeholder, never nonempty or
+        // Providers can return reasoning.content: [] or null while canonical replay
+        // omits it. Normalize only those empty placeholders, never nonempty or
         // unknown content, and leave both the checkpoint and wire input intact.
         if object.get("type").and_then(Value::as_str) == Some("reasoning")
             && object
                 .get("content")
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty)
+                .is_some_and(|c| c.is_null() || c.as_array().is_some_and(Vec::is_empty))
         {
             object.remove("content");
         }
@@ -323,8 +336,10 @@ pub(crate) async fn send(
 ) -> Result<StreamResponse> {
     validate(client)?;
     let full = websocket_body(body)?;
-    use sha2::{Digest, Sha256};
-    let channel = format!("{:x}", Sha256::digest(serde_json::to_vec(&client.config)?));
+    // Reuse AIClient's deterministic channel fingerprint (sorted custom_headers;
+    // excludes rotating OAuth access tokens on Codex subscription sessions) so
+    // HashMap randomization or token refresh never drops a live WS checkpoint.
+    let channel = client.channel_replay_fingerprint();
     let state = client.responses_sessions.session(
         context.as_ref().and_then(|c| c.conversation_scope.as_ref()),
         &channel,
@@ -423,8 +438,11 @@ pub(crate) async fn send(
                     let socket = socket.as_mut().unwrap();
                     // Revalidate after the network handshake as well as after admission.
                     authorize(client).await?;
+                    let wire_text =
+                        serde_json::to_string(&shared::OrderedRequestBody::new(&payload))
+                            .map_err(uncertain)?;
                     socket
-                        .send(Message::Text(payload.to_string().into()))
+                        .send(Message::Text(wire_text.into()))
                         .await
                         .map_err(uncertain)?;
                     receive(socket).await
@@ -602,6 +620,7 @@ impl WireEvents {
                     let output = value
                         .pointer("/response/output")
                         .and_then(Value::as_array)
+                        .filter(|items| !items.is_empty())
                         .cloned()
                         .or_else(|| {
                             (!self.output.is_empty())

@@ -403,7 +403,7 @@ pub fn build_get_tool_spec_description() -> String {
     r#"Read the full schema before first calling a deferred tool through CallDeferredTool.
 
 Do not call GetToolSpec again while its successful result with the full definition is still visible in the current context.
-If compaction or truncation removed that result, call GetToolSpec again before using CallDeferredTool. A summary mentioning a previously loaded tool or a past successful call does not load its definition. Reload also when the runtime reports a stale definition."#
+If compaction or truncation removed that result, call GetToolSpec again before using CallDeferredTool. A summary or past call does not load its definition; reload also if the runtime reports a stale definition."#
         .to_string()
 }
 
@@ -644,13 +644,116 @@ pub fn build_get_tool_spec_assistant_detail(
 
 fn build_deferred_tool_calling_schema(tool_name: &str, input_schema: &Value) -> String {
     let tool_name = serde_json::to_string(tool_name).unwrap_or_else(|_| "\"\"".to_string());
-    let input_schema =
-        serde_json::to_string_pretty(input_schema).unwrap_or_else(|_| input_schema.to_string());
+    let input_schema = serde_json::to_string_pretty(&OrderedJsonSchema(input_schema))
+        .unwrap_or_else(|_| input_schema.to_string());
     let input_schema = indent_following_lines(&input_schema, "    ");
 
     format!(
         "{{\n  \"type\": \"object\",\n  \"additionalProperties\": false,\n  \"required\": [\"tool_name\", \"args\"],\n  \"properties\": {{\n    \"tool_name\": {{\n      \"const\": {tool_name}\n    }},\n    \"args\": {input_schema}\n  }}\n}}"
     )
+}
+
+/// Deterministic JSON Schema serializer that preserves intentional parameter
+/// ordering (`x-property-order`, then `required` order, then remaining keys)
+/// even though `serde_json::Map` uses `BTreeMap` by default.
+struct OrderedJsonSchema<'a>(&'a Value);
+
+struct OrderedPropertiesMap<'a>(&'a serde_json::Map<String, Value>, Vec<&'a str>);
+
+impl serde::Serialize for OrderedPropertiesMap<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        let mut emitted = HashSet::with_capacity(self.0.len());
+        for key in &self.1 {
+            if let Some((k, v)) = self.0.get_key_value(*key) {
+                if emitted.insert(k.as_str()) {
+                    map.serialize_entry(k, &OrderedJsonSchema(v))?;
+                }
+            }
+        }
+        for (k, v) in self.0 {
+            if emitted.insert(k.as_str()) {
+                map.serialize_entry(k, &OrderedJsonSchema(v))?;
+            }
+        }
+        map.end()
+    }
+}
+
+impl serde::Serialize for OrderedJsonSchema<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.0 {
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&OrderedJsonSchema(item))?;
+                }
+                seq.end()
+            }
+            Value::Object(obj) => {
+                let prop_order: Vec<&str> = obj
+                    .get("x-property-order")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .chain(
+                        obj.get("required")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str),
+                    )
+                    .collect();
+                let has_properties = obj.get("properties").is_some_and(Value::is_object);
+                let visible_len = obj.len() - usize::from(obj.contains_key("x-property-order"));
+                let mut map = serializer.serialize_map(Some(visible_len))?;
+                if has_properties {
+                    const PRIORITY_KEYS: &[&str] =
+                        &["type", "description", "enum", "required", "properties"];
+                    let mut emitted = HashSet::with_capacity(visible_len);
+                    for key in PRIORITY_KEYS {
+                        if let Some((k, v)) = obj.get_key_value(*key) {
+                            emitted.insert(k.as_str());
+                            if *key == "properties" {
+                                if let Some(props) = v.as_object() {
+                                    map.serialize_entry(
+                                        k,
+                                        &OrderedPropertiesMap(props, prop_order.clone()),
+                                    )?;
+                                    continue;
+                                }
+                            }
+                            map.serialize_entry(k, &OrderedJsonSchema(v))?;
+                        }
+                    }
+                    for (k, v) in obj {
+                        if k == "x-property-order" || !emitted.insert(k.as_str()) {
+                            continue;
+                        }
+                        map.serialize_entry(k, &OrderedJsonSchema(v))?;
+                    }
+                } else {
+                    for (k, v) in obj {
+                        if k == "x-property-order" {
+                            continue;
+                        }
+                        map.serialize_entry(k, &OrderedJsonSchema(v))?;
+                    }
+                }
+                map.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
 }
 
 fn indent_following_lines(value: &str, indentation: &str) -> String {
@@ -688,11 +791,9 @@ fn escape_get_tool_spec_xml_text(value: &str) -> String {
 
 pub fn tool_manifest_sort_rank(tool_name: &str) -> usize {
     match tool_name {
-        "AgentSpawn" | "AgentFork" => 1,
-        "AgentSendInput" => 1,
-        "AgentControl" => 1,
-        "AgentWait" => 1,
-        "ExecCommand" => 2,
+        "Task" | "AgentSpawn" | "AgentFork" | "AgentSendInput" | "AgentControl" | "AgentList"
+        | "AgentWait" => 1,
+        "ExecCommand" | "WriteStdin" | "ExecControl" => 2,
         "Glob" => 4,
         "Grep" => 5,
         "Read" => 6,
@@ -702,9 +803,10 @@ pub fn tool_manifest_sort_rank(tool_name: &str) -> usize {
         "WebFetch" => 10,
         "WebSearch" => 11,
         "TodoWrite" => 12,
-        "Skill" => 13,
+        "FindSkill" | "Skill" => 13,
         GET_TOOL_SPEC_TOOL_NAME => 15,
-        "ControlHub" => 16,
+        CALL_DEFERRED_TOOL_NAME => 16,
+        "ControlHub" => 17,
         _ => 100,
     }
 }
@@ -1699,7 +1801,18 @@ impl<Tool: ToolRegistryItem + ?Sized> ToolRegistry<Tool> {
     }
 
     pub fn get_all_tools(&self) -> Vec<ToolRef<Tool>> {
-        self.tools.values().cloned().collect()
+        let mut static_tools = Vec::with_capacity(self.tools.len());
+        let mut dynamic_tools = Vec::new();
+        for (name, tool) in &self.tools {
+            if self.dynamic_tools.contains_key(name) {
+                dynamic_tools.push((name.as_str(), tool.clone()));
+            } else {
+                static_tools.push(tool.clone());
+            }
+        }
+        dynamic_tools.sort_by(|(a, _), (b, _)| a.cmp(b));
+        static_tools.extend(dynamic_tools.into_iter().map(|(_, tool)| tool));
+        static_tools
     }
 
     pub fn current_snapshot_generation(&self) -> u64 {
@@ -2429,10 +2542,6 @@ pub fn miniapp_headless_agent_tool_restrictions() -> ToolRuntimeRestrictions {
             "ControlHub is unavailable in MiniApp headless agent runs.",
         ),
         (
-            "GenerativeUI",
-            "GenerativeUI is unavailable in MiniApp headless agent runs.",
-        ),
-        (
             "ComputerUse",
             "ComputerUse is unavailable in MiniApp headless agent runs.",
         ),
@@ -2441,12 +2550,16 @@ pub fn miniapp_headless_agent_tool_restrictions() -> ToolRuntimeRestrictions {
             "ReviewPlatform is unavailable in MiniApp headless agent runs.",
         ),
         (
-            "MiniappInit",
-            "MiniappInit is unavailable in MiniApp headless agent runs.",
+            "InitMiniApp",
+            "InitMiniApp is unavailable in MiniApp headless agent runs.",
         ),
         (
-            "Playbook",
-            "Playbook is unavailable in MiniApp headless agent runs.",
+            "FinalizeMiniApp",
+            "FinalizeMiniApp is unavailable in MiniApp headless agent runs.",
+        ),
+        (
+            "PublishMiniApp",
+            "PublishMiniApp is unavailable in MiniApp headless agent runs.",
         ),
         (
             "MiniAppBrowser",
@@ -2494,13 +2607,7 @@ pub fn miniapp_headless_agent_tool_restrictions() -> ToolRuntimeRestrictions {
 /// allowlist (rather than a longer deny list) keeps newly registered tools
 /// closed by default.
 pub fn miniapp_market_strict_agent_tool_restrictions() -> ToolRuntimeRestrictions {
-    const ALLOWED_TOOLS: &[&str] = &[
-        "WebSearch",
-        "WebFetch",
-        "GetToolSpec",
-        "CallDeferredTool",
-        "GetTime",
-    ];
+    const ALLOWED_TOOLS: &[&str] = &["WebSearch", "WebFetch", "GetToolSpec", "CallDeferredTool"];
 
     let mut restrictions = miniapp_headless_agent_tool_restrictions();
     restrictions.allowed_tool_names = ALLOWED_TOOLS
@@ -2553,7 +2660,7 @@ pub fn tool_restrictions_for_delegation_policy(
 ) -> ToolRuntimeRestrictions {
     let mut restrictions = ToolRuntimeRestrictions::default();
     if !delegation_policy.allow_subagent_spawn {
-        for tool_name in ["AgentSpawn", "AgentFork"] {
+        for tool_name in ["Task", "AgentSpawn", "AgentFork"] {
             restrictions.denied_tool_names.insert(tool_name.to_string());
             restrictions.denied_tool_messages.insert(
                 tool_name.to_string(),
@@ -3040,16 +3147,18 @@ mod tests {
         assert!(scoped.is_tool_allowed("Grep"));
         // Adding app context must never narrow a research Agent into a
         // closed-book file reader, including deferred tool exposure.
-        for tool in [
-            "WebSearch",
-            "WebFetch",
-            "GetTime",
-            "GetToolSpec",
-            "CallDeferredTool",
-        ] {
+        for tool in ["WebSearch", "WebFetch", "GetToolSpec", "CallDeferredTool"] {
             assert!(scoped.is_tool_allowed(tool), "context must retain {tool}");
         }
-        for tool in ["Write", "Edit", "ExecCommand", "AgentSpawn"] {
+        for tool in [
+            "Write",
+            "Edit",
+            "ExecCommand",
+            "AgentSpawn",
+            "InitMiniApp",
+            "FinalizeMiniApp",
+            "PublishMiniApp",
+        ] {
             assert!(!scoped.is_tool_allowed(tool));
         }
         assert_eq!(

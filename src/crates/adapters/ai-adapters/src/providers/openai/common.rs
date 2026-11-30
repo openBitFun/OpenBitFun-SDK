@@ -357,6 +357,62 @@ pub(crate) fn extract_tool_name(tool: &serde_json::Value) -> String {
         .to_string()
 }
 
+pub(crate) const OPENAI_PROMPT_CACHE_KEY_MAX_LEN: usize = 64;
+
+/// Clamps an OpenAI `prompt_cache_key` to the API's 64-character limit while
+/// keeping keys <= 64 chars verbatim and deterministically hashing longer keys.
+pub(crate) fn clamp_prompt_cache_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.chars().count() <= OPENAI_PROMPT_CACHE_KEY_MAX_LEN {
+        return trimmed.to_string();
+    }
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(trimmed.as_bytes()));
+    let prefix: String = trimmed.chars().take(47).collect();
+    format!("{prefix}_{}", &digest[..16])
+}
+
+/// Official OpenAI reasoning and GPT-5+ models reject legacy `max_tokens` on
+/// Chat Completions and require `max_completion_tokens`.
+pub(crate) fn uses_max_completion_tokens(url: &str, model_name: &str) -> bool {
+    if !shared::is_https_endpoint(url, "api.openai.com", "/v1") {
+        return false;
+    }
+    let model = model_name
+        .trim()
+        .to_ascii_lowercase()
+        .rsplit_once('/')
+        .map(|(_, tail)| tail.to_string())
+        .unwrap_or_else(|| model_name.trim().to_ascii_lowercase());
+    model.starts_with("o1")
+        || model.starts_with("o3")
+        || model.starts_with("o4")
+        || model.starts_with("gpt-5")
+        || model.starts_with("gpt-6")
+        || model.starts_with("codex-")
+}
+
+/// Ensures `reasoning.summary = "auto"` when reasoning is active (`effort != "none"`).
+pub(crate) fn ensure_reasoning_summary_opt_in(request_body: &mut serde_json::Value) {
+    let Some(reasoning) = request_body
+        .get_mut("reasoning")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    let disabled = reasoning
+        .get("effort")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|effort| effort.eq_ignore_ascii_case("none"));
+    if disabled {
+        reasoning.remove("summary");
+        return;
+    }
+    reasoning
+        .entry("summary".to_string())
+        .or_insert_with(|| serde_json::Value::String("auto".to_string()));
+}
+
 pub(crate) fn attach_tools(
     request_body: &mut serde_json::Value,
     tools: Option<Vec<serde_json::Value>>,

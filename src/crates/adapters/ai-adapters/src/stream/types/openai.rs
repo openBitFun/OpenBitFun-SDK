@@ -18,6 +18,12 @@ struct PromptTokensDetails {
 }
 
 #[derive(Debug, Deserialize)]
+struct CompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
 struct OpenAIUsage {
     #[serde(default)]
     prompt_tokens: u32,
@@ -26,6 +32,8 @@ struct OpenAIUsage {
     #[serde(default)]
     total_tokens: u32,
     prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<CompletionTokensDetails>,
     /// DeepSeek extension. Subset of `prompt_tokens`. Absent on non-DeepSeek
     /// providers. Prefer this over `prompt_tokens_details.cached_tokens` when
     /// both are present — DeepSeek-native is the authoritative source.
@@ -46,12 +54,15 @@ impl From<OpenAIUsage> for UnifiedTokenUsage {
             .and_then(|details| details.cached_tokens);
         // DeepSeek extension wins when both present.
         let cache_read = usage.prompt_cache_hit_tokens.or(standard_cached);
+        let reasoning_tokens = usage
+            .completion_tokens_details
+            .and_then(|details| details.reasoning_tokens);
 
         Self {
             prompt_token_count: usage.prompt_tokens,
             candidates_token_count: usage.completion_tokens,
             total_token_count: usage.total_tokens,
-            reasoning_token_count: None,
+            reasoning_token_count: reasoning_tokens,
             cached_content_token_count: cache_read,
             cache_creation_token_count: None,
         }
@@ -60,6 +71,7 @@ impl From<OpenAIUsage> for UnifiedTokenUsage {
 
 #[derive(Debug, Deserialize)]
 struct Choice {
+    #[serde(default)]
     #[allow(dead_code)]
     index: usize,
     /// MiniMax's last SSE frame switches to non-streaming `chat.completion`
@@ -93,11 +105,15 @@ struct Delta {
     /// MiniMax-specific reasoning field; used as fallback when `reasoning_content` is absent.
     reasoning_details: Option<Vec<ReasoningDetail>>,
     content: Option<String>,
+    /// Structured safety refusal text emitted by OpenAI models.
+    #[serde(default)]
+    refusal: Option<String>,
     tool_calls: Option<Vec<OpenAIToolCall>>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
 struct OpenAIToolCall {
+    #[serde(default)]
     #[allow(dead_code)]
     index: usize,
     #[allow(dead_code)]
@@ -133,12 +149,15 @@ struct FunctionCall {
 
 #[derive(Debug, Deserialize)]
 pub struct OpenAISSEData {
+    #[serde(default)]
     #[allow(dead_code)]
     id: String,
     #[serde(default)]
     #[allow(dead_code)]
     created: Option<u64>,
+    #[serde(default)]
     model: String,
+    #[serde(default)]
     choices: Vec<Choice>,
     usage: Option<OpenAIUsage>,
 }
@@ -195,37 +214,39 @@ impl OpenAISSEData {
             reasoning,
             reasoning_details,
             content,
+            refusal,
             tool_calls,
             ..
         } = delta;
 
         // Treat empty strings the same as absent fields for assistant text (MiniMax sends
-        // `content: ""` in reasoning-only chunks). Keep empty reasoning content so downstream
-        // can replay structurally present thinking blocks when a provider requires it.
-        let content = content.filter(|s| !s.is_empty());
-        let reasoning_content = reasoning_content.or(reasoning);
+        // `content: ""` in reasoning-only chunks). Surface structured `refusal` if content is empty.
+        let content = content
+            .filter(|s| !s.is_empty())
+            .or_else(|| refusal.filter(|s| !s.is_empty()));
+        // Keep structurally-empty `reasoning_content: Some("")` when no non-empty
+        // alternative exists, so providers like DeepSeek can replay the turn shape,
+        // while still allowing non-empty `reasoning` or `reasoning_details` to take precedence.
+        let non_empty_details = reasoning_details.and_then(|details| {
+            let text: String = details
+                .into_iter()
+                .filter(|d| d.detail_type.as_deref() == Some("reasoning.text"))
+                .filter_map(|d| d.text)
+                .collect();
+            (!text.is_empty()).then_some(text)
+        });
+        let reasoning_content = match reasoning_content {
+            Some(s) if !s.is_empty() => Some(s),
+            empty_opt => reasoning
+                .filter(|s| !s.is_empty())
+                .or(non_empty_details)
+                .or(empty_opt),
+        };
         // OpenAI's Chat Completions contract uses `null` until a choice has
         // actually finished. Some OpenAI-compatible gateways serialize that
         // state as an empty string; treat it as an intermediate chunk so it
         // cannot finalize and discard a tool-call argument buffer.
         let finish_reason = finish_reason.filter(|reason| !reason.trim().is_empty());
-
-        // MiniMax uses `reasoning_details` instead of `reasoning_content`.
-        // Collect all "reasoning.text" entries and join them as a fallback.
-        let reasoning_content = reasoning_content.or_else(|| {
-            reasoning_details.and_then(|details| {
-                let text: String = details
-                    .into_iter()
-                    .filter(|d| d.detail_type.as_deref() == Some("reasoning.text"))
-                    .filter_map(|d| d.text)
-                    .collect();
-                if text.is_empty() {
-                    None
-                } else {
-                    Some(text)
-                }
-            })
-        });
 
         let mut responses = Vec::new();
 
@@ -922,5 +943,51 @@ mod tests {
             .clone();
         assert_eq!(usage.cached_content_token_count, None);
         assert_eq!(usage.cache_creation_token_count, None);
+    }
+
+    #[test]
+    fn parses_reasoning_tokens_refusal_and_prefers_non_empty_reasoning_details() {
+        let usage_chunk = r#"{
+            "id": "chatcmpl_1",
+            "model": "o3-2025-04-16",
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 500,
+                "completion_tokens": 200,
+                "total_tokens": 700,
+                "prompt_tokens_details": { "cached_tokens": 384 },
+                "completion_tokens_details": { "reasoning_tokens": 120 }
+            }
+        }"#;
+        let parsed: OpenAISSEData = serde_json::from_str(usage_chunk).expect("usage chunk");
+        let events = parsed.into_unified_responses();
+        assert_eq!(events[0].response_model.as_deref(), Some("o3-2025-04-16"));
+        let usage = events[0].usage.as_ref().expect("usage");
+        assert_eq!(usage.cached_content_token_count, Some(384));
+        assert_eq!(usage.reasoning_token_count, Some(120));
+
+        let refusal_chunk = r#"{
+            "choices": [{
+                "delta": { "content": "", "refusal": "I cannot comply with that request." }
+            }]
+        }"#;
+        let refusal: OpenAISSEData = serde_json::from_str(refusal_chunk).expect("refusal chunk");
+        let refusal_events = refusal.into_unified_responses();
+        assert_eq!(
+            refusal_events[0].text.as_deref(),
+            Some("I cannot comply with that request.")
+        );
+
+        let mixed_reasoning = r#"{
+            "choices": [{
+                "delta": {
+                    "reasoning_content": "",
+                    "reasoning_details": [{ "type": "reasoning.text", "text": "step 1" }]
+                }
+            }]
+        }"#;
+        let mixed: OpenAISSEData = serde_json::from_str(mixed_reasoning).expect("mixed chunk");
+        let mixed_events = mixed.into_unified_responses();
+        assert_eq!(mixed_events[0].reasoning_content.as_deref(), Some("step 1"));
     }
 }

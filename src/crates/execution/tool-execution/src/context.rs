@@ -29,7 +29,15 @@ impl PrimaryModelFacts {
     pub fn multimodal_tool_output_supported(&self) -> bool {
         matches!(
             self.api_format.to_lowercase().as_str(),
-            "anthropic" | "openai" | "response" | "responses" | "gemini"
+            "anthropic"
+                | "openai"
+                | "response"
+                | "responses"
+                | "gemini"
+                | "google"
+                | "gemini-code-assist"
+                | "gemini_code_assist"
+                | "code-assist"
         )
     }
 }

@@ -23,6 +23,8 @@ pub struct GeminiSSEData {
     pub usage_metadata: Option<GeminiUsageMetadata>,
     #[serde(default)]
     pub prompt_feedback: Option<Value>,
+    #[serde(default)]
+    pub model_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,7 +54,7 @@ pub struct GeminiPart {
     pub text: Option<String>,
     #[serde(default)]
     pub thought: Option<bool>,
-    #[serde(default)]
+    #[serde(default, alias = "thought_signature")]
     pub thought_signature: Option<String>,
     #[serde(default)]
     pub function_call: Option<GeminiFunctionCall>,
@@ -65,6 +67,8 @@ pub struct GeminiPart {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GeminiFunctionCall {
+    #[serde(default)]
+    pub id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -100,8 +104,10 @@ pub struct GeminiUsageMetadata {
     pub total_token_count: u32,
     #[serde(default)]
     pub thoughts_token_count: Option<u32>,
-    #[serde(default)]
+    #[serde(default, alias = "totalCachedTokens")]
     pub cached_content_token_count: Option<u32>,
+    #[serde(default)]
+    pub tool_use_prompt_token_count: Option<u32>,
 }
 
 impl From<GeminiUsageMetadata> for UnifiedTokenUsage {
@@ -110,8 +116,11 @@ impl From<GeminiUsageMetadata> for UnifiedTokenUsage {
         let candidates_token_count = usage
             .candidates_token_count
             .saturating_add(reasoning_token_count.unwrap_or(0));
+        let prompt_token_count = usage
+            .prompt_token_count
+            .saturating_add(usage.tool_use_prompt_token_count.unwrap_or(0));
         Self {
-            prompt_token_count: usage.prompt_token_count,
+            prompt_token_count,
             candidates_token_count,
             total_token_count: usage.total_token_count,
             reasoning_token_count,
@@ -341,13 +350,38 @@ impl GeminiSSEData {
 
     pub fn into_unified_responses(self) -> Vec<UnifiedResponse> {
         let mut usage = self.usage_metadata.map(Into::into);
+        let mut response_model = self.model_version.filter(|m| !m.trim().is_empty());
         let prompt_feedback = self.prompt_feedback;
         let Some(candidate) = self.candidates.into_iter().next() else {
+            if let Some(feedback) = prompt_feedback {
+                let block_reason = feedback
+                    .get("blockReason")
+                    .and_then(Value::as_str)
+                    .filter(|r| !r.trim().is_empty())
+                    .map(ToString::to_string);
+                let mut metadata = serde_json::Map::new();
+                metadata.insert("promptFeedback".to_string(), feedback);
+                let text = block_reason
+                    .as_deref()
+                    .map(|reason| format!("Gemini blocked the prompt (blockReason: {reason})."));
+                return vec![UnifiedResponse {
+                    text,
+                    usage: usage.take(),
+                    tool_call_completion: block_reason
+                        .as_ref()
+                        .map(|_| ToolCallCompletion::ContentFiltered),
+                    finish_reason: block_reason,
+                    provider_metadata: Some(Value::Object(metadata)),
+                    response_model: response_model.take(),
+                    ..Default::default()
+                }];
+            }
             return usage
                 .take()
                 .map(|usage| {
                     vec![UnifiedResponse {
                         usage: Some(usage),
+                        response_model: response_model.take(),
                         ..Default::default()
                     }]
                 })
@@ -375,7 +409,7 @@ impl GeminiSSEData {
                         thinking_signature,
                         tool_call: Some(UnifiedToolCall {
                             tool_call_index: Some(part_index),
-                            id: None,
+                            id: function_call.id.filter(|id| !id.trim().is_empty()),
                             name: function_call.name,
                             arguments: serde_json::to_string(&arguments).ok(),
                             arguments_is_snapshot: true,
@@ -384,7 +418,7 @@ impl GeminiSSEData {
                         tool_call_completion: None,
                         finish_reason: None,
                         provider_metadata: None,
-                        response_model: None,
+                        response_model: response_model.take(),
                         model_response_replay: None,
                     });
                     continue;
@@ -441,7 +475,7 @@ impl GeminiSSEData {
                         tool_call_completion: None,
                         finish_reason: None,
                         provider_metadata: None,
-                        response_model: None,
+                        response_model: response_model.take(),
                         model_response_replay: None,
                     });
                     continue;
@@ -458,7 +492,7 @@ impl GeminiSSEData {
                         tool_call_completion: None,
                         finish_reason: None,
                         provider_metadata: None,
-                        response_model: None,
+                        response_model: response_model.take(),
                         model_response_replay: None,
                     });
                 }

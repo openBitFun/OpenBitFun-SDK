@@ -67,16 +67,35 @@ fn log_prompt_cache_diagnostics(request_body: &serde_json::Value) {
     );
 }
 
-fn ensure_reasoning_summary_opt_in(request_body: &mut serde_json::Value) {
-    let Some(reasoning) = request_body
-        .get_mut("reasoning")
-        .and_then(serde_json::Value::as_object_mut)
-    else {
+fn ensure_encrypted_reasoning_include(request_body: &mut serde_json::Value) {
+    let reasoning_active = request_body
+        .get("reasoning")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|reasoning| {
+            !reasoning
+                .get("effort")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|effort| effort.eq_ignore_ascii_case("none"))
+        });
+    if !reasoning_active || request_body.get("store") != Some(&serde_json::Value::Bool(false)) {
         return;
-    };
-    reasoning
-        .entry("summary".to_string())
-        .or_insert_with(|| serde_json::Value::String("auto".to_string()));
+    }
+    match request_body.get_mut("include") {
+        Some(serde_json::Value::Array(items)) => {
+            if !items
+                .iter()
+                .any(|item| item.as_str() == Some("reasoning.encrypted_content"))
+            {
+                items.push(serde_json::Value::String(
+                    "reasoning.encrypted_content".to_string(),
+                ));
+            }
+        }
+        None => {
+            request_body["include"] = serde_json::json!(["reasoning.encrypted_content"]);
+        }
+        _ => {}
+    }
 }
 
 fn compile_reasoning_action(
@@ -89,7 +108,11 @@ fn compile_reasoning_action(
             if value.trim().is_empty() {
                 return Err(anyhow!("Responses reasoning effort must not be empty"));
             }
-            body["reasoning"] = serde_json::json!({ "effort": value, "summary": "auto" });
+            if value.trim().eq_ignore_ascii_case("none") {
+                body["reasoning"] = serde_json::json!({ "effort": "none" });
+            } else {
+                body["reasoning"] = serde_json::json!({ "effort": value, "summary": "auto" });
+            }
             Ok(true)
         }
         ReasoningPresetAction::Toggle { enabled } => reasoning::compile_format_fallback(
@@ -138,7 +161,8 @@ fn try_build_request_body_with_context(
         .map(str::trim)
         .filter(|key| !key.is_empty())
     {
-        request_body["prompt_cache_key"] = serde_json::Value::String(prompt_cache_route_key.into());
+        request_body["prompt_cache_key"] =
+            serde_json::Value::String(common::clamp_prompt_cache_key(prompt_cache_route_key));
     }
 
     let base_reasoning_fields =
@@ -191,7 +215,8 @@ fn try_build_request_body_with_context(
         .map(str::trim)
         .filter(|key| !key.is_empty())
     {
-        request_body["prompt_cache_key"] = serde_json::Value::String(prompt_cache_route_key.into());
+        request_body["prompt_cache_key"] =
+            serde_json::Value::String(common::clamp_prompt_cache_key(prompt_cache_route_key));
     }
     if let Some(preset) = client.selected_reasoning_preset.as_ref() {
         shared::reset_reasoning_fields(
@@ -208,7 +233,8 @@ fn try_build_request_body_with_context(
             |action, body| compile_reasoning_action(preset, action, body),
         )?;
     }
-    ensure_reasoning_summary_opt_in(&mut request_body);
+    common::ensure_reasoning_summary_opt_in(&mut request_body);
+    ensure_encrypted_reasoning_include(&mut request_body);
     if let Some(schema) = request_context.and_then(|context| context.output_schema.as_ref()) {
         request_body["text"]["format"] = serde_json::json!({
             "type": "json_schema",
@@ -535,6 +561,7 @@ mod tests {
             conversation_scope: None,
             prompt_cache_route_key: Some("lineage-1".to_string()),
             output_schema: None,
+            ..Default::default()
         };
         let request_body = build_request_body_with_context(
             &client,
@@ -558,6 +585,7 @@ mod tests {
             conversation_scope: None,
             prompt_cache_route_key: None,
             output_schema: Some(schema.clone()),
+            ..Default::default()
         };
         let request_body = build_request_body_with_context(
             &test_client(),
@@ -570,5 +598,57 @@ mod tests {
 
         assert_eq!(request_body["text"]["format"]["type"], "json_schema");
         assert_eq!(request_body["text"]["format"]["schema"], schema);
+    }
+
+    #[test]
+    fn store_false_with_active_reasoning_adds_encrypted_content_include_only_when_enabled() {
+        let active = build_request_body(
+            &test_client(),
+            None,
+            Vec::new(),
+            None,
+            Some(json!({
+                "store": false,
+                "reasoning": { "effort": "high" }
+            })),
+        );
+        assert_eq!(active["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(
+            active["reasoning"],
+            json!({ "effort": "high", "summary": "auto" })
+        );
+
+        let none_effort = build_request_body(
+            &test_client(),
+            None,
+            Vec::new(),
+            None,
+            Some(json!({
+                "store": false,
+                "reasoning": { "effort": "none" }
+            })),
+        );
+        assert!(none_effort.get("include").is_none());
+        assert_eq!(none_effort["reasoning"], json!({ "effort": "none" }));
+    }
+
+    #[test]
+    fn responses_clamps_overlong_prompt_cache_key_deterministically() {
+        let long_key = format!("resp-lineage-{}", "a".repeat(90));
+        let request_context = ModelRequestContext {
+            prompt_cache_route_key: Some(long_key.clone()),
+            ..Default::default()
+        };
+        let body = build_request_body_with_context(
+            &test_client(),
+            None,
+            Vec::new(),
+            None,
+            None,
+            Some(&request_context),
+        );
+        let key = body["prompt_cache_key"].as_str().expect("prompt_cache_key");
+        assert_eq!(key.len(), 64);
+        assert_eq!(key, super::common::clamp_prompt_cache_key(&long_key));
     }
 }

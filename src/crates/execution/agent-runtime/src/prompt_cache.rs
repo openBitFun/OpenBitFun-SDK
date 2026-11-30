@@ -126,12 +126,92 @@ impl CachedUserContext {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeContextCacheIdentity {
+    pub scope_key: String,
+}
+
+impl RuntimeContextCacheIdentity {
+    pub fn new(scope_key: impl Into<String>) -> Self {
+        Self {
+            scope_key: scope_key.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedRuntimeContext {
+    #[serde(flatten)]
+    pub text: CachedPromptText,
+    pub identity: RuntimeContextCacheIdentity,
+}
+
+impl CachedRuntimeContext {
+    pub fn new(identity: RuntimeContextCacheIdentity, content: impl Into<String>) -> Self {
+        Self {
+            text: CachedPromptText::new(content),
+            identity,
+        }
+    }
+
+    pub fn is_usable(
+        &self,
+        identity: &RuntimeContextCacheIdentity,
+        ttl: Option<Duration>,
+        now_ms: u64,
+    ) -> bool {
+        self.identity == *identity && !self.text.is_expired(ttl, now_ms)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtcToolCallingGuideCacheIdentity {
+    pub scope_key: String,
+}
+
+impl PtcToolCallingGuideCacheIdentity {
+    pub fn new(scope_key: impl Into<String>) -> Self {
+        Self {
+            scope_key: scope_key.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedPtcToolCallingGuide {
+    #[serde(flatten)]
+    pub text: CachedPromptText,
+    pub identity: PtcToolCallingGuideCacheIdentity,
+}
+
+impl CachedPtcToolCallingGuide {
+    pub fn new(identity: PtcToolCallingGuideCacheIdentity, content: impl Into<String>) -> Self {
+        Self {
+            text: CachedPromptText::new(content),
+            identity,
+        }
+    }
+
+    pub fn is_usable(
+        &self,
+        identity: &PtcToolCallingGuideCacheIdentity,
+        ttl: Option<Duration>,
+        now_ms: u64,
+    ) -> bool {
+        self.identity == *identity && !self.text.is_expired(ttl, now_ms)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPromptCache {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<CachedSystemPrompt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_context: Option<CachedUserContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_context: Option<CachedRuntimeContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptc_tool_calling_guide: Option<CachedPtcToolCallingGuide>,
 }
 
 impl SessionPromptCache {
@@ -157,11 +237,32 @@ impl SessionPromptCache {
             changed = true;
         }
 
+        if self
+            .runtime_context
+            .as_ref()
+            .is_some_and(|entry| entry.text.is_expired(ttl, now_ms))
+        {
+            self.runtime_context = None;
+            changed = true;
+        }
+
+        if self
+            .ptc_tool_calling_guide
+            .as_ref()
+            .is_some_and(|entry| entry.text.is_expired(ttl, now_ms))
+        {
+            self.ptc_tool_calling_guide = None;
+            changed = true;
+        }
+
         changed
     }
 
     pub fn is_empty(&self) -> bool {
-        self.system_prompt.is_none() && self.user_context.is_none()
+        self.system_prompt.is_none()
+            && self.user_context.is_none()
+            && self.runtime_context.is_none()
+            && self.ptc_tool_calling_guide.is_none()
     }
 }
 
@@ -216,6 +317,8 @@ pub fn prompt_cache_persist_action(
 pub enum PromptCacheScope {
     SystemPrompt,
     UserContext,
+    RuntimeContext,
+    PtcToolCallingGuide,
     All,
 }
 
@@ -226,6 +329,14 @@ impl PromptCacheScope {
 
     fn clears_user_context(self) -> bool {
         matches!(self, Self::UserContext | Self::All)
+    }
+
+    fn clears_runtime_context(self) -> bool {
+        matches!(self, Self::RuntimeContext | Self::All)
+    }
+
+    fn clears_ptc_tool_calling_guide(self) -> bool {
+        matches!(self, Self::PtcToolCallingGuide | Self::All)
     }
 }
 
@@ -334,6 +445,60 @@ impl SessionPromptCacheStore {
         PromptCacheLookup::Miss
     }
 
+    pub fn lookup_runtime_context(
+        &self,
+        session_id: &str,
+        identity: &RuntimeContextCacheIdentity,
+        ttl: Option<Duration>,
+    ) -> PromptCacheLookup {
+        let now_ms = current_time_ms();
+        let Some(cache) = self.session_caches.get(session_id) else {
+            return PromptCacheLookup::Miss;
+        };
+        let Some(entry) = cache.runtime_context.as_ref() else {
+            return PromptCacheLookup::Miss;
+        };
+
+        if entry.is_usable(identity, ttl, now_ms) {
+            return PromptCacheLookup::Hit(entry.text.content.clone());
+        }
+
+        if entry.text.is_expired(ttl, now_ms) {
+            drop(cache);
+            self.invalidate(session_id, PromptCacheScope::RuntimeContext);
+            return PromptCacheLookup::Expired;
+        }
+
+        PromptCacheLookup::Miss
+    }
+
+    pub fn lookup_ptc_tool_calling_guide(
+        &self,
+        session_id: &str,
+        identity: &PtcToolCallingGuideCacheIdentity,
+        ttl: Option<Duration>,
+    ) -> PromptCacheLookup {
+        let now_ms = current_time_ms();
+        let Some(cache) = self.session_caches.get(session_id) else {
+            return PromptCacheLookup::Miss;
+        };
+        let Some(entry) = cache.ptc_tool_calling_guide.as_ref() else {
+            return PromptCacheLookup::Miss;
+        };
+
+        if entry.is_usable(identity, ttl, now_ms) {
+            return PromptCacheLookup::Hit(entry.text.content.clone());
+        }
+
+        if entry.text.is_expired(ttl, now_ms) {
+            drop(cache);
+            self.invalidate(session_id, PromptCacheScope::PtcToolCallingGuide);
+            return PromptCacheLookup::Expired;
+        }
+
+        PromptCacheLookup::Miss
+    }
+
     pub fn set_system_prompt(&self, session_id: &str, entry: CachedSystemPrompt) {
         if let Some(mut cache) = self.session_caches.get_mut(session_id) {
             cache.system_prompt = Some(entry);
@@ -342,7 +507,7 @@ impl SessionPromptCacheStore {
                 session_id.to_string(),
                 SessionPromptCache {
                     system_prompt: Some(entry),
-                    user_context: None,
+                    ..Default::default()
                 },
             );
         }
@@ -355,8 +520,36 @@ impl SessionPromptCacheStore {
             self.session_caches.insert(
                 session_id.to_string(),
                 SessionPromptCache {
-                    system_prompt: None,
                     user_context: Some(entry),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    pub fn set_runtime_context(&self, session_id: &str, entry: CachedRuntimeContext) {
+        if let Some(mut cache) = self.session_caches.get_mut(session_id) {
+            cache.runtime_context = Some(entry);
+        } else {
+            self.session_caches.insert(
+                session_id.to_string(),
+                SessionPromptCache {
+                    runtime_context: Some(entry),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    pub fn set_ptc_tool_calling_guide(&self, session_id: &str, entry: CachedPtcToolCallingGuide) {
+        if let Some(mut cache) = self.session_caches.get_mut(session_id) {
+            cache.ptc_tool_calling_guide = Some(entry);
+        } else {
+            self.session_caches.insert(
+                session_id.to_string(),
+                SessionPromptCache {
+                    ptc_tool_calling_guide: Some(entry),
+                    ..Default::default()
                 },
             );
         }
@@ -406,6 +599,12 @@ impl SessionPromptCacheStore {
             changed = true;
         }
         if scope.clears_user_context() && cache.user_context.take().is_some() {
+            changed = true;
+        }
+        if scope.clears_runtime_context() && cache.runtime_context.take().is_some() {
+            changed = true;
+        }
+        if scope.clears_ptc_tool_calling_guide() && cache.ptc_tool_calling_guide.take().is_some() {
             changed = true;
         }
         changed
@@ -470,7 +669,7 @@ mod tests {
         assert!(matches!(
             store.lookup_system_prompt(
                 "session-1",
-                &SystemPromptCacheIdentity::new("template:cowork_mode"),
+                &SystemPromptCacheIdentity::new("template:claw_mode"),
                 None,
             ),
             PromptCacheLookup::Miss

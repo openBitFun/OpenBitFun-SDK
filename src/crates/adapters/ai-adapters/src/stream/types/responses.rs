@@ -48,18 +48,30 @@ pub struct ResponsesDone {
 
 #[derive(Debug, Deserialize)]
 pub struct ResponsesUsage {
+    #[serde(default)]
     pub input_tokens: u32,
     #[serde(default)]
     pub input_tokens_details: Option<ResponsesInputTokensDetails>,
+    #[serde(default)]
     pub output_tokens: u32,
+    #[serde(default)]
+    pub output_tokens_details: Option<ResponsesOutputTokensDetails>,
+    #[serde(default)]
     pub total_tokens: u32,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ResponsesInputTokensDetails {
+    #[serde(default)]
     pub cached_tokens: u32,
     #[serde(default)]
     pub cache_write_tokens: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResponsesOutputTokensDetails {
+    #[serde(default)]
+    pub reasoning_tokens: Option<u32>,
 }
 
 impl From<ResponsesUsage> for UnifiedTokenUsage {
@@ -68,11 +80,14 @@ impl From<ResponsesUsage> for UnifiedTokenUsage {
             .input_tokens_details
             .map(|details| (Some(details.cached_tokens), details.cache_write_tokens))
             .unwrap_or((None, None));
+        let reasoning_token_count = usage
+            .output_tokens_details
+            .and_then(|details| details.reasoning_tokens);
         Self {
             prompt_token_count: usage.input_tokens,
             candidates_token_count: usage.output_tokens,
             total_token_count: usage.total_tokens,
-            reasoning_token_count: None,
+            reasoning_token_count,
             cached_content_token_count,
             cache_creation_token_count,
         }
@@ -121,10 +136,11 @@ pub fn parse_responses_output_item(
                 .map(|content| {
                     content
                         .iter()
-                        .filter(|item| {
-                            item.get("type").and_then(Value::as_str) == Some("output_text")
+                        .filter_map(|item| match item.get("type").and_then(Value::as_str) {
+                            Some("output_text") => item.get("text").and_then(Value::as_str),
+                            Some("refusal") => item.get("refusal").and_then(Value::as_str),
+                            _ => None,
                         })
-                        .filter_map(|item| item.get("text").and_then(Value::as_str))
                         .collect::<String>()
                 })
                 .filter(|text| !text.is_empty());
@@ -181,7 +197,7 @@ fn parse_responses_replay_item(item: &Value) -> Option<ModelResponseReplayItem> 
                 Some(summary) => parse_reasoning_summary(summary)?,
                 None => Vec::new(),
             };
-            let content = match item.get("content") {
+            let content = match item.get("content").filter(|content| !content.is_null()) {
                 Some(content) => Some(parse_reasoning_content(content)?),
                 None => None,
             };
@@ -268,9 +284,33 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn accepts_null_reasoning_content_as_absent_for_replay() {
+        let item = serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "encrypted_content": "opaque",
+            "summary": [{"type": "summary_text", "text": "plan"}],
+            "content": null
+        });
+        let capture = parse_responses_replay_capture(&[item])
+            .expect("null reasoning content must be treated as absent");
+        assert_eq!(capture.items.len(), 1);
+        match &capture.items[0] {
+            ModelResponseReplayItem::OpaqueReasoning {
+                content,
+                opaque_state,
+                ..
+            } => {
+                assert!(content.is_none());
+                assert_eq!(opaque_state, "opaque");
+            }
+            other => panic!("unexpected replay item: {other:?}"),
+        }
+    }
+
+    #[test]
     fn rejects_reasoning_content_that_cannot_be_replayed_losslessly() {
         for content in [
-            serde_json::json!(null),
             serde_json::json!({}),
             serde_json::json!([{"type":"unknown", "text":"keep"}]),
             serde_json::json!([{"type":"reasoning_text"}]),

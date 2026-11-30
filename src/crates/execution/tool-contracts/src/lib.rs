@@ -31,13 +31,13 @@ pub mod tool_snapshot;
 
 #[cfg(feature = "acp-bridge")]
 pub use acp_tool_bridge::{
-    acp_external_agent_tool_input_schema, build_acp_external_agent_tool_definition,
-    build_acp_external_agent_tool_name, build_acp_external_agent_tool_result,
-    normalize_name_for_acp_tool_part, render_acp_external_agent_rejected_message,
-    render_acp_external_agent_result_for_assistant, render_acp_external_agent_result_message,
-    render_acp_external_agent_use_message, validate_acp_external_agent_tool_input,
-    AcpExternalAgentToolDefinition, AcpExternalAgentToolDefinitionInput, ACP_TOOL_PREFIX,
-    ACP_TOOL_SUFFIX,
+    acp_external_agent_tool_input_schema, acp_external_agent_tool_output_schema,
+    build_acp_external_agent_tool_definition, build_acp_external_agent_tool_name,
+    build_acp_external_agent_tool_result, normalize_name_for_acp_tool_part,
+    render_acp_external_agent_rejected_message, render_acp_external_agent_result_for_assistant,
+    render_acp_external_agent_result_message, render_acp_external_agent_use_message,
+    validate_acp_external_agent_tool_input, AcpExternalAgentToolDefinition,
+    AcpExternalAgentToolDefinitionInput, ACP_TOOL_PREFIX, ACP_TOOL_SUFFIX,
 };
 pub use deferred_tool::{
     call_deferred_tool_description, call_deferred_tool_input_schema,
@@ -102,7 +102,8 @@ pub use input_validator::InputValidator;
 #[cfg(feature = "mcp-bridge")]
 pub use mcp_tool_bridge::{
     build_mcp_tool_bridge_definition, build_mcp_tool_bridge_name, build_mcp_tool_bridge_result,
-    mcp_tool_bridge_dynamic_tool_info, mcp_tool_bridge_short_description, normalize_name_for_mcp,
+    build_mcp_tool_bridge_result_with_images, mcp_tool_bridge_dynamic_tool_info,
+    mcp_tool_bridge_short_description, normalize_name_for_mcp,
     render_mcp_tool_bridge_rejected_message, render_mcp_tool_bridge_result_message,
     render_mcp_tool_bridge_use_message, validate_mcp_tool_bridge_input, McpToolBridgeBehaviorHints,
     McpToolBridgeDefinition, McpToolBridgeDefinitionInput, McpToolBridgeToolInfo,

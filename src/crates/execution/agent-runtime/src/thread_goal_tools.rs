@@ -78,15 +78,38 @@ pub fn build_goal_tool_result(
     include_completion_report: bool,
 ) -> Result<GoalToolResult, ThreadGoalToolError> {
     let response = goal_tool_response(goal, include_completion_report);
-    let data = serde_json::to_value(response).map_err(|error| {
+    let data = serde_json::to_value(&response).map_err(|error| {
         ThreadGoalToolError::validation(format!("failed to serialize goal tool result: {error}"))
     })?;
-    let result_for_assistant = data
-        .get("goal")
-        .and_then(|goal| goal.get("status"))
-        .and_then(|status| status.as_str())
-        .map(|status| format!("Thread goal status: {status}"))
-        .unwrap_or_else(|| "No thread goal is set.".to_string());
+    let result_for_assistant = match &response.goal {
+        Some(goal) => {
+            let status = data
+                .pointer("/goal/status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let mut lines = vec![
+                format!("Thread goal status: {status}"),
+                format!("Objective: {}", goal.objective),
+            ];
+            if let Some(budget) = goal.token_budget {
+                let remaining = response.remaining_tokens.unwrap_or(0);
+                lines.push(format!(
+                    "Token budget: {} used / {} total ({} remaining)",
+                    goal.tokens_used, budget, remaining
+                ));
+            } else if goal.tokens_used > 0 {
+                lines.push(format!("Tokens used: {}", goal.tokens_used));
+            }
+            if goal.time_used_seconds > 0 {
+                lines.push(format!("Elapsed seconds: {}", goal.time_used_seconds));
+            }
+            if let Some(report) = &response.completion_budget_report {
+                lines.push(report.clone());
+            }
+            lines.join("\n")
+        }
+        None => "No thread goal is set.".to_string(),
+    };
     Ok(GoalToolResult {
         data,
         result_for_assistant,

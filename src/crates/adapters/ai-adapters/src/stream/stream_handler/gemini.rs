@@ -40,29 +40,55 @@ impl GeminiToolCallState {
     fn assign_id(&mut self, tool_call: &mut crate::stream::types::unified::UnifiedToolCall) {
         let tool_key = tool_call.tool_call_index;
         if let Some(existing_id) = tool_call.id.as_ref().filter(|value| !value.is_empty()) {
-            self.active_calls.insert(
-                tool_key,
-                (
-                    existing_id.clone(),
-                    tool_call.name.clone().filter(|value| !value.is_empty()),
-                ),
-            );
+            if tool_call.arguments_is_snapshot {
+                self.next_index += 1;
+                let global_index = self.next_index - 1;
+                tool_call.tool_call_index = Some(global_index);
+                self.active_calls.insert(
+                    Some(global_index),
+                    (
+                        existing_id.clone(),
+                        tool_call.name.clone().filter(|value| !value.is_empty()),
+                    ),
+                );
+            } else {
+                self.active_calls.insert(
+                    tool_key,
+                    (
+                        existing_id.clone(),
+                        tool_call.name.clone().filter(|value| !value.is_empty()),
+                    ),
+                );
+            }
             return;
         }
 
         let tool_name = tool_call.name.clone().filter(|value| !value.is_empty());
-        if let Some((_, active_name)) = self.active_calls.get(&tool_key) {
-            if active_name == &tool_name {
-                tool_call.id = None;
-                return;
+        // Incremental argument deltas (`arguments_is_snapshot == false`) reuse the
+        // active tool call ID for the same slot. Complete snapshot function calls
+        // (`arguments_is_snapshot == true`, standard Gemini SSE) each represent a
+        // distinct call even when sequential SSE chunks both start at part_index 0.
+        if !tool_call.arguments_is_snapshot {
+            if let Some((_, active_name)) = self.active_calls.get(&tool_key) {
+                if active_name == &tool_name {
+                    tool_call.id = None;
+                    return;
+                }
             }
         }
 
         self.next_index += 1;
+        let global_index = self.next_index - 1;
         let generated_id = format!("gemini_call_{}_{}", self.stream_id, self.next_index);
-        tool_call.id = Some(generated_id.clone());
-        self.active_calls
-            .insert(tool_key, (generated_id, tool_name));
+        if tool_call.arguments_is_snapshot {
+            tool_call.tool_call_index = Some(global_index);
+            self.active_calls
+                .insert(Some(global_index), (generated_id.clone(), tool_name));
+        } else {
+            self.active_calls
+                .insert(tool_key, (generated_id.clone(), tool_name));
+        }
+        tool_call.id = Some(generated_id);
     }
 }
 
@@ -525,5 +551,62 @@ mod tests {
         let error = extract_api_error(&event).expect("provider error");
         assert_eq!(error.category, ErrorCategory::ContextOverflow);
         assert_eq!(error.provider_code.as_deref(), Some("INVALID_ARGUMENT"));
+    }
+
+    #[tokio::test]
+    async fn prompt_feedback_block_reason_with_empty_candidates_maps_to_content_filtered() {
+        let (events, _) = parse_http_event(
+            serde_json::json!({
+                "modelVersion": "gemini-3-pro-preview",
+                "promptFeedback": { "blockReason": "SAFETY" },
+                "usageMetadata": {
+                    "promptTokenCount": 50,
+                    "candidatesTokenCount": 0,
+                    "totalTokenCount": 50
+                }
+            }),
+            false,
+        )
+        .await;
+
+        let ok_events: Vec<_> = events.into_iter().map(Result::unwrap).collect();
+        assert!(
+            ok_events
+                .iter()
+                .any(|e| e.response_model.as_deref() == Some("gemini-3-pro-preview")),
+            "expected modelVersion to populate response_model: {ok_events:?}"
+        );
+        assert!(
+            ok_events.iter().any(|e| e.finish_reason.as_deref() == Some("SAFETY")
+                && e.tool_call_completion
+                    == Some(openbitfun_agent_stream::ToolCallCompletion::ContentFiltered)),
+            "expected promptFeedback.blockReason to emit ContentFiltered finish reason: {ok_events:?}"
+        );
+    }
+
+    #[test]
+    fn assigns_distinct_indices_and_ids_for_sequential_snapshot_calls_with_same_name() {
+        let mut state = GeminiToolCallState::new();
+
+        let mut first = UnifiedToolCall {
+            tool_call_index: Some(0),
+            id: None,
+            name: Some("Read".to_string()),
+            arguments: Some("{\"path\":\"a.rs\"}".to_string()),
+            arguments_is_snapshot: true,
+        };
+        state.assign_id(&mut first);
+
+        let mut second = UnifiedToolCall {
+            tool_call_index: Some(0),
+            id: None,
+            name: Some("Read".to_string()),
+            arguments: Some("{\"path\":\"b.rs\"}".to_string()),
+            arguments_is_snapshot: true,
+        };
+        state.assign_id(&mut second);
+
+        assert_ne!(first.id, second.id);
+        assert_ne!(first.tool_call_index, second.tool_call_index);
     }
 }

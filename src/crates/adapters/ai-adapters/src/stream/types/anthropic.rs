@@ -5,7 +5,7 @@ use serde::Deserialize;
 pub(crate) fn map_anthropic_stop_reason(reason: &str) -> ToolCallCompletion {
     match reason.trim().to_ascii_lowercase().as_str() {
         "tool_use" => ToolCallCompletion::NormalToolUse,
-        "max_tokens" => ToolCallCompletion::OutputLimit,
+        "max_tokens" | "model_context_window_exceeded" => ToolCallCompletion::OutputLimit,
         "refusal" => ToolCallCompletion::Failed,
         "end_turn" | "stop_sequence" | "pause_turn" => ToolCallCompletion::NormalNoToolUse,
         _ => ToolCallCompletion::Unknown,
@@ -19,6 +19,8 @@ pub struct MessageStart {
 
 #[derive(Debug, Deserialize)]
 pub struct Message {
+    #[serde(default)]
+    pub model: Option<String>,
     pub usage: Option<Usage>,
 }
 
@@ -128,10 +130,17 @@ pub enum ContentBlock {
         thinking: Option<String>,
         signature: Option<String>,
     },
+    #[serde(rename = "redacted_thinking")]
+    RedactedThinking { data: String },
     #[serde(rename = "text")]
     Text,
     #[serde(rename = "tool_use")]
-    ToolUse { id: String, name: String },
+    ToolUse {
+        id: String,
+        name: String,
+        #[serde(default)]
+        input: Option<serde_json::Value>,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -140,12 +149,19 @@ impl From<ContentBlockStart> for UnifiedResponse {
     fn from(value: ContentBlockStart) -> Self {
         let mut result = UnifiedResponse::default();
         match value.content_block {
-            ContentBlock::ToolUse { id, name } => {
+            ContentBlock::ToolUse { id, name, input } => {
+                // Only forward non-empty initial input objects; empty `{}` is the
+                // standard Anthropic streaming placeholder before input_json_delta chunks.
+                let initial_args = input.and_then(|val| {
+                    val.as_object()
+                        .filter(|obj| !obj.is_empty())
+                        .and_then(|_| serde_json::to_string(&val).ok())
+                });
                 let tool_call = UnifiedToolCall {
                     tool_call_index: value.index,
                     id: Some(id),
                     name: Some(name),
-                    arguments: None,
+                    arguments: initial_args,
                     arguments_is_snapshot: false,
                 };
                 result.tool_call = Some(tool_call);
@@ -157,6 +173,7 @@ impl From<ContentBlockStart> for UnifiedResponse {
                 result.reasoning_content = thinking;
                 result.thinking_signature = signature;
             }
+            ContentBlock::RedactedThinking { .. } => {}
             _ => {}
         }
         result
@@ -165,8 +182,13 @@ impl From<ContentBlockStart> for UnifiedResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct ContentBlockDelta {
-    index: Option<usize>,
-    delta: Delta,
+    pub index: Option<usize>,
+    pub delta: Delta,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ContentBlockStop {
+    pub index: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]

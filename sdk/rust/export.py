@@ -20,7 +20,7 @@ MEMBERS = [
 ]
 # The same fixtures are used by product compatibility tests and SDK member tests.
 RESOURCES = [
-    "LICENSE", "src/shared/agent-harness/wire-fixtures.json",
+    "LICENSE",
     "src/crates/services/legacy-migration/tests/fixtures/v0.2.19/home/projects/c--fixture-workspace/sessions/session-1",
 ]
 

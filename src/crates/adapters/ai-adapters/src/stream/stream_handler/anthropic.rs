@@ -1,20 +1,75 @@
 use super::inline_think::InlineThinkParser;
 use super::stream_stats::StreamStats;
 use super::{next_stream_item, StreamTimeoutController, StreamTimeoutStage, TimedStreamItem};
+use crate::providers::anthropic::message_converter::ANTHROPIC_MESSAGES_REPLAY_PROTOCOL;
 use crate::stream::types::anthropic::{
-    AnthropicSSEError, ContentBlock, ContentBlockDelta, ContentBlockStart, MessageDelta,
-    MessageStart, Usage,
+    AnthropicSSEError, ContentBlock, ContentBlockDelta, ContentBlockStart, ContentBlockStop, Delta,
+    MessageDelta, MessageStart, Usage,
 };
-use crate::stream::types::unified::UnifiedResponse;
+use crate::stream::types::unified::{UnifiedResponse, UnifiedToolCall};
 use anyhow::{anyhow, Result};
 use eventsource_stream::Eventsource;
 use log::{error, trace};
-use openbitfun_core_types::errors::AiProviderError;
+use openbitfun_agent_stream::ModelResponseReplayCapture;
+use openbitfun_core_types::{
+    errors::AiProviderError, ModelReasoningContentPart, ModelResponseReplayItem,
+};
 use reqwest::Response;
+use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
 const AI_STREAM_RESPONSE_TARGET: &str = "ai::anthropic_stream_response";
+
+enum AnthropicThinkingRecord {
+    Thinking { text: String, signature: String },
+    Redacted { data: String },
+}
+
+fn build_anthropic_thinking_replay(
+    records: &[AnthropicThinkingRecord],
+) -> Option<ModelResponseReplayCapture> {
+    let has_redacted = records
+        .iter()
+        .any(|r| matches!(r, AnthropicThinkingRecord::Redacted { data } if !data.is_empty()));
+    let signed_thinking_count = records
+        .iter()
+        .filter(|r| matches!(r, AnthropicThinkingRecord::Thinking { signature, .. } if !signature.is_empty()))
+        .count();
+    if !has_redacted && signed_thinking_count <= 1 {
+        return None;
+    }
+    let items: Vec<ModelResponseReplayItem> = records
+        .iter()
+        .filter_map(|record| match record {
+            AnthropicThinkingRecord::Redacted { data } if !data.is_empty() => {
+                Some(ModelResponseReplayItem::OpaqueReasoning {
+                    item_id: Some("redacted_thinking".to_string()),
+                    summary: Vec::new(),
+                    content: None,
+                    opaque_state: data.clone(),
+                })
+            }
+            AnthropicThinkingRecord::Thinking { text, signature } if !signature.is_empty() => {
+                Some(ModelResponseReplayItem::OpaqueReasoning {
+                    item_id: Some("thinking".to_string()),
+                    summary: Vec::new(),
+                    content: Some(vec![ModelReasoningContentPart { text: text.clone() }]),
+                    opaque_state: signature.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    if items.is_empty() {
+        None
+    } else {
+        Some(ModelResponseReplayCapture {
+            protocol: ANTHROPIC_MESSAGES_REPLAY_PROTOCOL.to_string(),
+            items,
+        })
+    }
+}
 
 /// Convert a byte stream into a structured response stream
 ///
@@ -36,6 +91,10 @@ pub async fn handle_anthropic_stream(
     let mut inline_think_parser = InlineThinkParser::new(inline_think_in_text);
     let mut timeout_controller = StreamTimeoutController::new(ttft_timeout, idle_timeout);
     let mut received_finish_reason = false;
+    let mut response_model: Option<String> = None;
+    let mut thinking_records: Vec<AnthropicThinkingRecord> = Vec::new();
+    let mut thinking_record_by_block: HashMap<usize, usize> = HashMap::new();
+    let mut active_tool_saw_args: HashMap<usize, bool> = HashMap::new();
 
     loop {
         let sse = match next_stream_item(&mut stream, &timeout_controller).await {
@@ -120,6 +179,9 @@ pub async fn handle_anthropic_stream(
                         continue;
                     }
                 };
+                if let Some(model) = message_start.message.model.filter(|m| !m.trim().is_empty()) {
+                    response_model = Some(model);
+                }
                 if let Some(message_usage) = message_start.message.usage {
                     usage.update(&message_usage);
                 }
@@ -136,22 +198,51 @@ pub async fn handle_anthropic_stream(
                         return;
                     }
                 };
-                // Emit for Thinking and ToolUse content_block_start events.
-                // Note: For Thinking blocks, the Anthropic protocol sends signature=null
-                // in content_block_start and the actual signature in a subsequent
-                // signature_delta event. Both emit a UnifiedResponse; the downstream
-                // processor correctly overwrites the initial null signature.
-                if matches!(
-                    content_block_start.content_block,
-                    ContentBlock::Thinking { .. } | ContentBlock::ToolUse { .. }
-                ) {
-                    emit_normalized_response(
-                        &mut inline_think_parser,
-                        &mut timeout_controller,
-                        &tx_event,
-                        &mut stats,
-                        UnifiedResponse::from(content_block_start),
-                    );
+                let block_index = content_block_start.index;
+                match &content_block_start.content_block {
+                    ContentBlock::Thinking {
+                        thinking,
+                        signature,
+                    } => {
+                        let rec_idx = thinking_records.len();
+                        thinking_records.push(AnthropicThinkingRecord::Thinking {
+                            text: thinking.clone().unwrap_or_default(),
+                            signature: signature.clone().unwrap_or_default(),
+                        });
+                        if let Some(idx) = block_index {
+                            thinking_record_by_block.insert(idx, rec_idx);
+                        }
+                        emit_normalized_response(
+                            &mut inline_think_parser,
+                            &mut timeout_controller,
+                            &tx_event,
+                            &mut stats,
+                            UnifiedResponse::from(content_block_start),
+                        );
+                    }
+                    ContentBlock::RedactedThinking { data } => {
+                        if !data.is_empty() {
+                            thinking_records
+                                .push(AnthropicThinkingRecord::Redacted { data: data.clone() });
+                        }
+                    }
+                    ContentBlock::ToolUse { input, .. } => {
+                        let has_initial_args = input
+                            .as_ref()
+                            .and_then(|v| v.as_object())
+                            .is_some_and(|obj| !obj.is_empty());
+                        if let Some(idx) = block_index {
+                            active_tool_saw_args.insert(idx, has_initial_args);
+                        }
+                        emit_normalized_response(
+                            &mut inline_think_parser,
+                            &mut timeout_controller,
+                            &tx_event,
+                            &mut stats,
+                            UnifiedResponse::from(content_block_start),
+                        );
+                    }
+                    _ => {}
                 }
             }
             "content_block_delta" => {
@@ -166,19 +257,88 @@ pub async fn handle_anthropic_stream(
                         return;
                     }
                 };
+                let block_index = content_block_delta.index;
+                let mut accumulated_signature: Option<String> = None;
+                match &content_block_delta.delta {
+                    Delta::Thinking { thinking } => {
+                        if let Some(rec) = block_index
+                            .and_then(|idx| thinking_record_by_block.get(&idx).copied())
+                            .and_then(|r| thinking_records.get_mut(r))
+                        {
+                            if let AnthropicThinkingRecord::Thinking { text, .. } = rec {
+                                text.push_str(thinking);
+                            }
+                        }
+                    }
+                    Delta::Signature { signature } => {
+                        if let Some(rec) = block_index
+                            .and_then(|idx| thinking_record_by_block.get(&idx).copied())
+                            .and_then(|r| thinking_records.get_mut(r))
+                        {
+                            if let AnthropicThinkingRecord::Thinking {
+                                signature: stored, ..
+                            } = rec
+                            {
+                                stored.push_str(signature);
+                                accumulated_signature = Some(stored.clone());
+                            }
+                        }
+                    }
+                    Delta::InputJson { partial_json } => {
+                        if !partial_json.is_empty() {
+                            if let Some(idx) = block_index {
+                                active_tool_saw_args.insert(idx, true);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 match UnifiedResponse::try_from(content_block_delta) {
-                    Ok(unified_response) => emit_normalized_response(
-                        &mut inline_think_parser,
-                        &mut timeout_controller,
-                        &tx_event,
-                        &mut stats,
-                        unified_response,
-                    ),
+                    Ok(mut unified_response) => {
+                        if let Some(sig) = accumulated_signature {
+                            unified_response.thinking_signature = Some(sig);
+                        }
+                        emit_normalized_response(
+                            &mut inline_think_parser,
+                            &mut timeout_controller,
+                            &tx_event,
+                            &mut stats,
+                            unified_response,
+                        );
+                    }
                     Err(e) => {
                         stats.increment("skip:invalid_content_block_delta");
                         error!("Skipping invalid content_block_delta: {}", e);
                     }
                 };
+            }
+            "content_block_stop" => {
+                if let Ok(stop) = serde_json::from_str::<ContentBlockStop>(&data) {
+                    if let Some(idx) = stop.index {
+                        if active_tool_saw_args.remove(&idx) == Some(false) {
+                            // Parameterless tool calls send `input: {}` in content_block_start
+                            // with no non-empty input_json_delta chunks. Emit `{}` so the
+                            // downstream accumulator never sees an empty JSON buffer.
+                            let unified_response = UnifiedResponse {
+                                tool_call: Some(UnifiedToolCall {
+                                    tool_call_index: Some(idx),
+                                    id: None,
+                                    name: None,
+                                    arguments: Some("{}".to_string()),
+                                    arguments_is_snapshot: false,
+                                }),
+                                ..Default::default()
+                            };
+                            emit_normalized_response(
+                                &mut inline_think_parser,
+                                &mut timeout_controller,
+                                &tx_event,
+                                &mut stats,
+                                unified_response,
+                            );
+                        }
+                    }
+                }
             }
             "message_delta" => {
                 let mut message_delta: MessageDelta = match serde_json::from_str(&data) {
@@ -198,7 +358,14 @@ pub async fn handle_anthropic_stream(
                 } else {
                     Some(usage.clone())
                 };
-                let unified_response = UnifiedResponse::from(message_delta);
+                let mut unified_response = UnifiedResponse::from(message_delta);
+                if unified_response.response_model.is_none() {
+                    unified_response.response_model = response_model.take();
+                }
+                if unified_response.model_response_replay.is_none() {
+                    unified_response.model_response_replay =
+                        build_anthropic_thinking_replay(&thinking_records);
+                }
                 if unified_response.finish_reason.is_some() {
                     received_finish_reason = true;
                 }

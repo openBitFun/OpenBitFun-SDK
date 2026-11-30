@@ -168,6 +168,27 @@ fn without_rejected_usage_option(
     Some(body)
 }
 
+use std::collections::HashSet;
+use std::sync::{OnceLock, RwLock};
+
+static STREAM_OPTIONS_UNSUPPORTED_URLS: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+
+fn is_stream_options_unsupported(url: &str) -> bool {
+    STREAM_OPTIONS_UNSUPPORTED_URLS
+        .get()
+        .and_then(|set| set.read().ok())
+        .is_some_and(|set| set.contains(url))
+}
+
+fn mark_stream_options_unsupported(url: &str) {
+    let set = STREAM_OPTIONS_UNSUPPORTED_URLS.get_or_init(|| RwLock::new(HashSet::new()));
+    if let Ok(mut guard) = set.write() {
+        if guard.len() < 256 {
+            guard.insert(url.to_string());
+        }
+    }
+}
+
 fn try_build_request_body_with_context(
     client: &AIClient,
     url: &str,
@@ -190,12 +211,22 @@ fn try_build_request_body_with_context(
 
     let base_reasoning_fields = shared::capture_reasoning_fields(
         &request_body,
-        &["thinking", "enable_thinking", "reasoning_effort"],
+        &[
+            "thinking",
+            "enable_thinking",
+            "thinking_budget",
+            "reasoning_effort",
+        ],
         &[],
     );
 
     if let Some(max_tokens) = client.config.max_tokens {
-        request_body["max_tokens"] = serde_json::json!(max_tokens);
+        let key = if common::uses_max_completion_tokens(url, &client.config.model) {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        request_body[key] = serde_json::json!(max_tokens);
     }
 
     let protected_keys = &[
@@ -203,6 +234,7 @@ fn try_build_request_body_with_context(
         "messages",
         "stream",
         "max_tokens",
+        "max_completion_tokens",
         "tool_stream",
         "tools",
     ];
@@ -227,7 +259,14 @@ fn try_build_request_body_with_context(
     let protected_body = shared::protect_request_body(
         client,
         &mut request_body,
-        &["model", "messages", "stream", "max_tokens", "tool_stream"],
+        &[
+            "model",
+            "messages",
+            "stream",
+            "max_tokens",
+            "max_completion_tokens",
+            "tool_stream",
+        ],
         &[],
     );
 
@@ -248,14 +287,19 @@ fn try_build_request_body_with_context(
             .filter(|key| !key.is_empty())
         {
             request_body["prompt_cache_key"] =
-                serde_json::Value::String(prompt_cache_route_key.into());
+                serde_json::Value::String(common::clamp_prompt_cache_key(prompt_cache_route_key));
         }
     }
     if let Some(preset) = client.selected_reasoning_preset.as_ref() {
         shared::reset_reasoning_fields(
             &mut request_body,
             base_reasoning_fields.as_ref(),
-            &["thinking", "enable_thinking", "reasoning_effort"],
+            &[
+                "thinking",
+                "enable_thinking",
+                "thinking_budget",
+                "reasoning_effort",
+            ],
             &[],
         );
         shared::apply_reasoning_actions(
@@ -295,7 +339,9 @@ fn try_build_request_body_with_context(
         });
     }
 
-    include_usage_by_default(&mut request_body);
+    if !is_stream_options_unsupported(url) {
+        include_usage_by_default(&mut request_body);
+    }
 
     shared::log_request_body(
         "ai::openai_stream_request",
@@ -389,6 +435,7 @@ pub(crate) async fn send_stream(
 
     let compatibility = crate::providers::opencode::FreeTools::prepare(client, &mut request_body)?;
 
+    let url_for_fallback = url.clone();
     execute_sse_request_with_http_fallback(
         Some(client),
         "OpenAI Streaming API",
@@ -416,7 +463,16 @@ pub(crate) async fn send_stream(
                 idle_timeout,
             )
         },
-        without_rejected_usage_option,
+        move |status, error_text, request_body| {
+            let retry = without_rejected_usage_option(status, error_text, request_body);
+            if retry.is_some()
+                && !url_for_fallback.starts_with("http://127.0.0.1")
+                && !url_for_fallback.starts_with("http://localhost")
+            {
+                mark_stream_options_unsupported(&url_for_fallback);
+            }
+            retry
+        },
     )
     .await
     .map(|response| compatibility.wrap(response))
@@ -921,5 +977,48 @@ mod tests {
         assert!(error.to_string().contains("Fixture authorization revoked"));
         assert_eq!(authorization.0.load(Ordering::SeqCst), 2);
         assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn official_openai_reasoning_models_use_max_completion_tokens_and_clamp_cache_key() {
+        let mut official = client("https://api.openai.com/v1/chat/completions");
+        official.config.model = "o3".to_string();
+        official.config.max_tokens = Some(8192);
+        let long_key = format!("session-{}", "x".repeat(80));
+        let ctx = ModelRequestContext {
+            prompt_cache_route_key: Some(long_key.clone()),
+            ..Default::default()
+        };
+        let body = build_request_body_with_context(
+            &official,
+            &official.config.request_url,
+            vec![json!({"role": "user", "content": "hi"})],
+            None,
+            None,
+            Some(&ctx),
+        );
+        assert_eq!(body["max_completion_tokens"], json!(8192));
+        assert!(body.get("max_tokens").is_none());
+        let wire_key = body["prompt_cache_key"].as_str().expect("prompt_cache_key");
+        assert_eq!(wire_key.len(), 64);
+        assert_eq!(
+            wire_key,
+            common::clamp_prompt_cache_key(&long_key),
+            "clamped key must be deterministic"
+        );
+
+        let mut gateway = client("https://gateway.example.com/v1/chat/completions");
+        gateway.config.model = "o3".to_string();
+        gateway.config.max_tokens = Some(8192);
+        let gw_body = build_request_body_with_context(
+            &gateway,
+            &gateway.config.request_url,
+            vec![json!({"role": "user", "content": "hi"})],
+            None,
+            None,
+            None,
+        );
+        assert_eq!(gw_body["max_tokens"], json!(8192));
+        assert!(gw_body.get("max_completion_tokens").is_none());
     }
 }

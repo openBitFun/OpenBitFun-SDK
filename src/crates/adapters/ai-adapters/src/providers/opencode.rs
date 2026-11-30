@@ -189,7 +189,11 @@ impl FreeTools {
             }
         }
         if !mapping.stubs.is_empty() && body.get("tool_choice").is_none() {
-            body["tool_choice"] = json!("auto");
+            body["tool_choice"] =
+                match crate::client::format::ApiFormat::parse(&client.config.format)? {
+                    crate::client::format::ApiFormat::Anthropic => json!({"type": "auto"}),
+                    _ => json!("auto"),
+                };
         }
         // Only traverse protocol message containers, never schemas, arguments,
         // user content objects, or opaque provider reasoning/replay state.

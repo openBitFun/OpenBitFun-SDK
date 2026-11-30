@@ -62,6 +62,16 @@ pub struct PtcToolSpecRequest {
     pub tool_name: String,
 }
 
+/// A PTC-local request to search available/deferred tools by keywords.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PtcSearchToolsRequest {
+    pub operation_id: String,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_results: Option<usize>,
+}
+
 #[async_trait]
 pub trait PtcToolCallHandler: Send + Sync {
     async fn call(&self, request: PtcNestedToolCall) -> PortResult<Value>;
@@ -71,6 +81,14 @@ pub trait PtcToolCallHandler: Send + Sync {
         Err(PortError::new(
             PortErrorKind::NotAvailable,
             "PTC deferred tool definition loading is unavailable",
+        ))
+    }
+
+    async fn search_tools(&self, request: PtcSearchToolsRequest) -> PortResult<Value> {
+        let _ = request;
+        Err(PortError::new(
+            PortErrorKind::NotAvailable,
+            "PTC tool search is unavailable",
         ))
     }
 }

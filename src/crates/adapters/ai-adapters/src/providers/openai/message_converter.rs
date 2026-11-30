@@ -1,5 +1,6 @@
 //! OpenAI message format converter
 
+use crate::client::format::ApiFormat;
 use crate::stream::types::responses::OPENAI_RESPONSES_REPLAY_PROTOCOL;
 use crate::types::{Message, ToolDefinition};
 use log::{error, warn};
@@ -8,6 +9,386 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 pub struct OpenAIMessageConverter;
+
+enum ContentPart<'a> {
+    Text(std::borrow::Cow<'a, str>),
+    ImageUrl {
+        url: std::borrow::Cow<'a, str>,
+        detail: Option<&'a str>,
+    },
+    ImageFile {
+        id: &'a str,
+        detail: Option<&'a str>,
+    },
+    FileData {
+        file_data: std::borrow::Cow<'a, str>,
+        filename: Option<&'a str>,
+    },
+    FileId {
+        id: &'a str,
+    },
+    FileUrl {
+        url: &'a str,
+        filename: Option<&'a str>,
+    },
+    Audio {
+        data: &'a str,
+        format: &'a str,
+    },
+}
+
+/// OpenAI Chat Completions `input_audio.format` strictly accepts `"wav"` or `"mp3"`.
+fn openai_chat_audio_format_from_mime(mime: &str) -> Option<&'static str> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "audio/wav" | "audio/wave" | "audio/x-wav" | "wav" => Some("wav"),
+        "audio/mpeg" | "audio/mp3" | "mp3" => Some("mp3"),
+        _ => None,
+    }
+}
+
+/// Strip `<openbitfun-mem-citation>...</openbitfun-mem-citation>` (or unterminated tail)
+/// so Responses replay remains aligned with UI-cleaned assistant text without losing
+/// `encrypted_content` or WebSocket incremental prefix matching.
+fn strip_memory_citation_blocks(text: &str) -> String {
+    const OPEN: &str = "<openbitfun-mem-citation>";
+    const CLOSE: &str = "</openbitfun-mem-citation>";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + OPEN.len()..];
+        if let Some(end) = after_open.find(CLOSE) {
+            rest = &after_open[end + CLOSE.len()..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+impl<'a> ContentPart<'a> {
+    fn parse(part: &'a Value, role: &str, format: ApiFormat) -> Option<Self> {
+        let fields = part.as_object()?;
+        let allow_media =
+            role == "user" || (format == ApiFormat::OpenAIResponses && role != "assistant");
+        match part.get("type").and_then(Value::as_str) {
+            Some("text" | "input_text" | "output_text") => {
+                // Reject arbitrary user JSON objects that happen to carry `type: "text"`
+                // alongside unrelated fields (matches Anthropic & Gemini guards).
+                if !fields
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "type" | "text" | "cache_control"))
+                {
+                    return None;
+                }
+                Some(Self::Text(std::borrow::Cow::Borrowed(
+                    part["text"].as_str()?,
+                )))
+            }
+            Some("image_url" | "input_image") if allow_media => {
+                let image = &part["image_url"];
+                let detail = image["detail"].as_str().or_else(|| part["detail"].as_str());
+                if let Some(url) = image["url"].as_str().or_else(|| image.as_str()) {
+                    return Some(Self::ImageUrl {
+                        url: std::borrow::Cow::Borrowed(url),
+                        detail,
+                    });
+                }
+                if part["type"] == "input_image" {
+                    if let Some(id) = part["file_id"].as_str().filter(|id| !id.is_empty()) {
+                        if format == ApiFormat::OpenAIResponses {
+                            return Some(Self::ImageFile { id, detail });
+                        }
+                        return Some(Self::Text(std::borrow::Cow::Owned(format!(
+                            "[Unsupported image file_id ({id}) for OpenAI Chat API]"
+                        ))));
+                    }
+                }
+                None
+            }
+            Some("image") if allow_media => {
+                // Cross-dialect Anthropic image block -> OpenAI image_url / input_image
+                let source = part.get("source")?.as_object()?;
+                match source.get("type").and_then(Value::as_str)? {
+                    "base64" => {
+                        let mime = source.get("media_type")?.as_str()?;
+                        let data = source.get("data")?.as_str()?;
+                        if mime.is_empty() || data.is_empty() {
+                            return None;
+                        }
+                        Some(Self::ImageUrl {
+                            url: std::borrow::Cow::Owned(format!("data:{mime};base64,{data}")),
+                            detail: None,
+                        })
+                    }
+                    "url" => Some(Self::ImageUrl {
+                        url: std::borrow::Cow::Borrowed(source.get("url")?.as_str()?),
+                        detail: None,
+                    }),
+                    "file" => {
+                        let id = source.get("file_id")?.as_str()?;
+                        if format == ApiFormat::OpenAIResponses {
+                            Some(Self::ImageFile { id, detail: None })
+                        } else {
+                            Some(Self::Text(std::borrow::Cow::Owned(format!(
+                                "[Unsupported image file_id ({id}) for OpenAI Chat API]"
+                            ))))
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            Some("file" | "input_file") if allow_media => {
+                let inner = part
+                    .get("file")
+                    .and_then(Value::as_object)
+                    .or_else(|| part.as_object())?;
+                let filename = inner.get("filename").and_then(Value::as_str);
+                if let Some(file_data) = inner.get("file_data").and_then(Value::as_str) {
+                    if file_data.is_empty() {
+                        return None;
+                    }
+                    return Some(Self::FileData {
+                        file_data: std::borrow::Cow::Borrowed(file_data),
+                        filename,
+                    });
+                }
+                if let Some(file_id) = inner.get("file_id").and_then(Value::as_str) {
+                    if file_id.is_empty() {
+                        return None;
+                    }
+                    return Some(Self::FileId { id: file_id });
+                }
+                if let Some(file_url) = inner.get("file_url").and_then(Value::as_str) {
+                    if !file_url.is_empty() {
+                        if format == ApiFormat::OpenAIResponses {
+                            return Some(Self::FileUrl {
+                                url: file_url,
+                                filename,
+                            });
+                        }
+                        let label = filename.unwrap_or(file_url);
+                        return Some(Self::Text(std::borrow::Cow::Owned(format!(
+                            "[Unsupported file URL attachment ({label}: {file_url}) for OpenAI Chat API]"
+                        ))));
+                    }
+                }
+                None
+            }
+            Some("document") if allow_media => {
+                // Cross-dialect Anthropic document block -> OpenAI file / input_file
+                let source = part.get("source")?.as_object()?;
+                let filename = part.get("title").and_then(Value::as_str);
+                match source.get("type").and_then(Value::as_str)? {
+                    "base64" => {
+                        let mime = source.get("media_type")?.as_str()?;
+                        let data = source.get("data")?.as_str()?;
+                        if mime.is_empty() || data.is_empty() {
+                            return None;
+                        }
+                        Some(Self::FileData {
+                            file_data: std::borrow::Cow::Owned(format!(
+                                "data:{mime};base64,{data}"
+                            )),
+                            filename,
+                        })
+                    }
+                    "text" => {
+                        let data = source.get("data")?.as_str()?;
+                        Some(Self::Text(std::borrow::Cow::Borrowed(data)))
+                    }
+                    "url" => {
+                        let url = source.get("url")?.as_str()?;
+                        if format == ApiFormat::OpenAIResponses {
+                            Some(Self::FileUrl { url, filename })
+                        } else {
+                            let label = filename.unwrap_or(url);
+                            Some(Self::Text(std::borrow::Cow::Owned(format!(
+                                "[Unsupported document URL attachment ({label}: {url}) for OpenAI Chat API]"
+                            ))))
+                        }
+                    }
+                    "file" => Some(Self::FileId {
+                        id: source.get("file_id")?.as_str()?,
+                    }),
+                    _ => None,
+                }
+            }
+            Some("input_audio" | "audio") if allow_media => {
+                let inner = part
+                    .get("input_audio")
+                    .and_then(Value::as_object)
+                    .or_else(|| part.as_object())?;
+                let data = inner.get("data")?.as_str()?;
+                let raw_fmt = inner
+                    .get("format")
+                    .and_then(Value::as_str)
+                    .unwrap_or("audio");
+                if data.is_empty() {
+                    return None;
+                }
+                if format == ApiFormat::OpenAIResponses {
+                    return Some(Self::Text(std::borrow::Cow::Owned(format!(
+                        "[Unsupported audio attachment ({raw_fmt}) for OpenAI Responses API]"
+                    ))));
+                }
+                match openai_chat_audio_format_from_mime(raw_fmt) {
+                    Some(valid_fmt) => Some(Self::Audio {
+                        data,
+                        format: valid_fmt,
+                    }),
+                    None => Some(Self::Text(std::borrow::Cow::Owned(format!(
+                        "[Unsupported audio format ({raw_fmt}) for OpenAI Chat API; only wav and mp3 are supported]"
+                    )))),
+                }
+            }
+            Some("video" | "video_url") if allow_media => Some(Self::Text(
+                std::borrow::Cow::Borrowed("[Unsupported video attachment for OpenAI API]"),
+            )),
+            None if allow_media => {
+                // Cross-dialect Gemini fileData / inlineData block
+                if let Some(fd) = part
+                    .get("fileData")
+                    .or_else(|| part.get("file_data"))
+                    .and_then(Value::as_object)
+                {
+                    let uri = fd.get("fileUri").or_else(|| fd.get("file_uri"))?.as_str()?;
+                    if uri.is_empty() {
+                        return None;
+                    }
+                    let mime = fd
+                        .get("mimeType")
+                        .or_else(|| fd.get("mime_type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("file");
+                    return Some(Self::Text(std::borrow::Cow::Owned(format!(
+                        "[Unsupported remote file reference ({mime}: {uri}) for OpenAI API]"
+                    ))));
+                }
+                let inline = part.get("inlineData").or_else(|| part.get("inline_data"))?;
+                let payload = inline.as_object()?;
+                let mime = payload
+                    .get("mimeType")
+                    .or_else(|| payload.get("mime_type"))?
+                    .as_str()?;
+                let data = payload.get("data")?.as_str()?;
+                if mime.is_empty() || data.is_empty() {
+                    return None;
+                }
+                let lower = mime.to_ascii_lowercase();
+                if lower.starts_with("image/") {
+                    Some(Self::ImageUrl {
+                        url: std::borrow::Cow::Owned(format!("data:{mime};base64,{data}")),
+                        detail: None,
+                    })
+                } else if lower == "application/pdf" {
+                    Some(Self::FileData {
+                        file_data: std::borrow::Cow::Owned(format!("data:{mime};base64,{data}")),
+                        filename: Some("document.pdf"),
+                    })
+                } else if lower.starts_with("audio/") {
+                    if format == ApiFormat::OpenAIResponses {
+                        return Some(Self::Text(std::borrow::Cow::Owned(format!(
+                            "[Unsupported audio attachment ({mime}) for OpenAI Responses API]"
+                        ))));
+                    }
+                    match openai_chat_audio_format_from_mime(mime) {
+                        Some(valid_fmt) => Some(Self::Audio {
+                            data,
+                            format: valid_fmt,
+                        }),
+                        None => Some(Self::Text(std::borrow::Cow::Owned(format!(
+                            "[Unsupported audio format ({mime}) for OpenAI Chat API; only wav and mp3 are supported]"
+                        )))),
+                    }
+                } else if lower.starts_with("video/") {
+                    Some(Self::Text(std::borrow::Cow::Owned(format!(
+                        "[Unsupported video attachment ({mime}) for OpenAI API]"
+                    ))))
+                } else {
+                    Some(Self::Text(std::borrow::Cow::Owned(format!(
+                        "[Unsupported {mime} attachment for OpenAI API]"
+                    ))))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn wire(self, role: &str, format: ApiFormat) -> Value {
+        let responses = format == ApiFormat::OpenAIResponses;
+        let (mut item, detail) = match self {
+            Self::Text(text) => {
+                let kind = if responses {
+                    OpenAIMessageConverter::responses_text_item_type(role)
+                } else {
+                    "text"
+                };
+                return json!({"type": kind, "text": text});
+            }
+            Self::ImageUrl { url, detail } if responses => (
+                json!({"type": "input_image", "image_url": url}),
+                Some(detail.unwrap_or("auto")),
+            ),
+            Self::ImageUrl { url, detail } => (
+                json!({"type": "image_url", "image_url": {"url": url}}),
+                detail,
+            ),
+            Self::ImageFile { id, detail } => (
+                json!({"type": "input_image", "file_id": id}),
+                Some(detail.unwrap_or("auto")),
+            ),
+            Self::FileData {
+                file_data,
+                filename,
+            } => {
+                if responses {
+                    let mut obj = json!({"type": "input_file", "file_data": file_data});
+                    if let Some(name) = filename {
+                        obj["filename"] = json!(name);
+                    }
+                    return obj;
+                }
+                let mut inner = json!({"file_data": file_data});
+                if let Some(name) = filename {
+                    inner["filename"] = json!(name);
+                }
+                return json!({"type": "file", "file": inner});
+            }
+            Self::FileId { id } => {
+                if responses {
+                    return json!({"type": "input_file", "file_id": id});
+                }
+                return json!({"type": "file", "file": {"file_id": id}});
+            }
+            Self::FileUrl { url, filename } => {
+                let mut obj = json!({"type": "input_file", "file_url": url});
+                if let Some(name) = filename {
+                    obj["filename"] = json!(name);
+                }
+                return obj;
+            }
+            Self::Audio { data, format } => {
+                return json!({
+                    "type": "input_audio",
+                    "input_audio": {
+                        "data": data,
+                        "format": format
+                    }
+                });
+            }
+        };
+        if let Some(detail) = detail {
+            if responses {
+                item["detail"] = json!(detail);
+            } else {
+                item["image_url"]["detail"] = json!(detail);
+            }
+        }
+        item
+    }
+}
 
 impl OpenAIMessageConverter {
     pub fn convert_messages_to_responses_input(
@@ -35,10 +416,14 @@ impl OpenAIMessageConverter {
                         continue;
                     }
 
-                    if let Some(content_items) = Self::convert_message_content_to_responses_items(
-                        &msg.role,
-                        msg.content.as_deref(),
-                    ) {
+                    let has_tool_calls = msg.tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty());
+                    let emit_text = msg
+                        .content
+                        .as_deref()
+                        .filter(|content| !has_tool_calls || !content.trim().is_empty());
+                    if let Some(content_items) =
+                        Self::convert_message_content_to_responses_items(&msg.role, emit_text)
+                    {
                         input.push(json!({
                             "type": "message",
                             "role": "assistant",
@@ -185,8 +570,13 @@ impl OpenAIMessageConverter {
             }
         }
 
-        if (has_text_snapshots && replay_text != msg.content.as_deref().unwrap_or_default())
-            || assistant_message_used != assistant_message.is_some()
+        let expected_text = msg.content.as_deref().unwrap_or_default();
+        let text_matches = replay_text == expected_text
+            || (replay_text.contains("<openbitfun-mem-citation>")
+                && strip_memory_citation_blocks(&replay_text) == expected_text);
+        if (has_text_snapshots && !text_matches)
+            || (assistant_message_used && !has_text_snapshots && assistant_message.is_none())
+            || (!assistant_message_used && assistant_message.is_some())
             || used_tool_calls.len() != tool_calls.len()
         {
             return None;
@@ -285,7 +675,8 @@ impl OpenAIMessageConverter {
                         let data_url = format!("data:{};base64,{}", att.mime_type, att.data_base64);
                         json!({
                             "type": "input_image",
-                            "image_url": data_url
+                            "image_url": data_url,
+                            "detail": "auto"
                         })
                     })
                     .collect();
@@ -328,12 +719,14 @@ impl OpenAIMessageConverter {
         }
 
         Some(
-            Self::parse_responses_content_parts(role, content).unwrap_or_else(|| {
-                vec![json!({
-                    "type": text_item_type,
-                    "text": content,
-                })]
-            }),
+            Self::parse_content_parts(role, content, ApiFormat::OpenAIResponses).unwrap_or_else(
+                || {
+                    vec![json!({
+                        "type": text_item_type,
+                        "text": content,
+                    })]
+                },
+            ),
         )
     }
 
@@ -345,102 +738,35 @@ impl OpenAIMessageConverter {
         }
     }
 
-    fn parse_responses_content_parts(role: &str, content: &str) -> Option<Vec<Value>> {
-        let items = serde_json::from_str::<Value>(content)
-            .ok()?
-            .as_array()?
-            .clone();
-        if items.is_empty() {
-            return None;
-        }
-        let text_item_type = Self::responses_text_item_type(role);
-        let mut content_items = Vec::with_capacity(items.len());
-
-        for item in items {
-            let item_type = item.get("type").and_then(Value::as_str)?;
-            match item_type {
-                "text" | "input_text" | "output_text" => {
-                    let text = item.get("text").and_then(Value::as_str)?;
-                    content_items.push(json!({
-                        "type": text_item_type,
-                        "text": text,
-                    }));
-                }
-                "image_url" if role != "assistant" => {
-                    let image_url = Self::extract_image_url_value(item.get("image_url")?)?;
-                    content_items.push(json!({
-                        "type": "input_image",
-                        "image_url": image_url,
-                    }));
-                }
-                _ => return None,
-            }
-        }
-
-        Some(content_items)
+    #[cfg(feature = "vision-input")]
+    pub(crate) fn can_render_user_part(part: &Value, format: ApiFormat) -> bool {
+        ContentPart::parse(part, "user", format).is_some()
     }
 
-    fn parse_chat_completions_content_parts(role: &str, content: &str) -> Option<Vec<Value>> {
-        // Tool text is opaque, even when it happens to contain JSON content parts.
-        // Keeping it a string also works with providers that reject text arrays.
+    fn parse_content_parts(role: &str, content: &str, format: ApiFormat) -> Option<Vec<Value>> {
+        // Tool text is opaque, including JSON that happens to resemble content parts.
         if role == "tool" {
             return None;
         }
-        let items = serde_json::from_str::<Value>(content)
-            .ok()?
-            .as_array()?
-            .clone();
-        if items.is_empty() {
+        let parts: Vec<Value> = serde_json::from_str(content).ok()?;
+        if parts.is_empty() {
             return None;
         }
-        let mut content_items = Vec::with_capacity(items.len());
-
-        for item in items {
-            let item_type = item.get("type").and_then(Value::as_str)?;
-            match item_type {
-                "text" | "input_text" | "output_text" => {
-                    let text = item.get("text").and_then(Value::as_str)?;
-                    content_items.push(json!({
-                        "type": "text",
-                        "text": text,
-                    }));
-                }
-                "image_url" if role == "user" => {
-                    let image_url_value = item.get("image_url")?;
-                    let image_url = Self::extract_image_url_value(image_url_value)?;
-                    let mut content_item = json!({
-                        "type": "image_url",
-                        "image_url": {
-                            "url": image_url,
-                        }
-                    });
-                    if let Some(detail) = image_url_value.get("detail").and_then(Value::as_str) {
-                        content_item["image_url"]["detail"] = Value::String(detail.to_string());
-                    }
-                    content_items.push(content_item);
-                }
-                _ => return None,
-            }
-        }
-
-        Some(content_items)
-    }
-
-    fn extract_image_url_value(value: &Value) -> Option<String> {
-        value
-            .get("url")
-            .and_then(Value::as_str)
-            .or_else(|| value.as_str())
-            .map(ToString::to_string)
+        parts
+            .iter()
+            .map(|part| Some(ContentPart::parse(part, role, format)?.wire(role, format)))
+            .collect()
     }
 
     fn convert_single_message(mut msg: Message) -> Value {
+        let is_tool_error = msg.role == "tool" && msg.is_error.unwrap_or(false);
         // Prefix tool error content so the model can distinguish failures from normal results.
-        if msg.role == "tool" && msg.is_error.unwrap_or(false) {
-            if let Some(ref content) = msg.content {
-                if !content.starts_with("[TOOL ERROR]") {
-                    msg.content = Some(format!("[TOOL ERROR] {}", content));
-                }
+        if is_tool_error {
+            let text = msg.content.as_deref().unwrap_or_default();
+            if text.trim().is_empty() {
+                msg.content = Some("[TOOL ERROR] Tool execution failed".to_string());
+            } else if !text.starts_with("[TOOL ERROR]") {
+                msg.content = Some(format!("[TOOL ERROR] {}", text));
             }
         }
 
@@ -448,7 +774,7 @@ impl OpenAIMessageConverter {
             "role": msg.role,
         });
 
-        let has_tool_calls = msg.tool_calls.is_some();
+        let has_tool_calls = msg.tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty());
 
         if let Some(content) = msg.content {
             if content.trim().is_empty() {
@@ -466,7 +792,7 @@ impl OpenAIMessageConverter {
                 }
             } else {
                 if let Some(content_parts) =
-                    Self::parse_chat_completions_content_parts(&msg.role, &content)
+                    Self::parse_content_parts(&msg.role, &content, ApiFormat::OpenAIChat)
                 {
                     openai_msg["content"] = Value::Array(content_parts);
                 } else {
@@ -501,7 +827,7 @@ impl OpenAIMessageConverter {
             openai_msg["reasoning_content"] = Value::String(reasoning);
         }
 
-        if let Some(tool_calls) = msg.tool_calls {
+        if let Some(tool_calls) = msg.tool_calls.filter(|tcs| !tcs.is_empty()) {
             let openai_tool_calls: Vec<Value> = tool_calls
                 .into_iter()
                 .map(|tc| {
@@ -1230,5 +1556,135 @@ mod tests {
         ]);
 
         assert_eq!(input[1]["content"][0]["text"], json!("<assistant_prefill>"));
+    }
+
+    #[test]
+    fn converts_multimodal_files_audio_video_and_cross_dialect_parts_for_chat_and_responses() {
+        let user_parts = json!([
+            { "type": "text", "text": "Review attachments" },
+            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw==" } },
+            { "type": "document", "title": "report.pdf", "source": { "type": "base64", "media_type": "application/pdf", "data": "JVBERi0=" } },
+            { "type": "input_audio", "input_audio": { "data": "UklGRg==", "format": "wav" } },
+            { "type": "video_url", "video_url": { "url": "https://example.com/clip.mp4" } },
+            { "inlineData": { "mimeType": "audio/mp3", "data": "SUQz" } }
+        ]);
+
+        let chat =
+            OpenAIMessageConverter::convert_messages(vec![Message::user(user_parts.to_string())]);
+        let chat_parts = chat[0]["content"].as_array().expect("chat parts");
+        assert_eq!(
+            chat_parts[0],
+            json!({ "type": "text", "text": "Review attachments" })
+        );
+        assert_eq!(
+            chat_parts[1],
+            json!({ "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw==" } })
+        );
+        assert_eq!(
+            chat_parts[2],
+            json!({
+                "type": "file",
+                "file": { "filename": "report.pdf", "file_data": "data:application/pdf;base64,JVBERi0=" }
+            })
+        );
+        assert_eq!(
+            chat_parts[3],
+            json!({ "type": "input_audio", "input_audio": { "data": "UklGRg==", "format": "wav" } })
+        );
+        assert_eq!(chat_parts[4]["type"], json!("text"));
+        assert!(chat_parts[4]["text"].as_str().unwrap().contains("video"));
+        assert_eq!(
+            chat_parts[5],
+            json!({ "type": "input_audio", "input_audio": { "data": "SUQz", "format": "mp3" } })
+        );
+
+        let (_, responses_input) = OpenAIMessageConverter::convert_messages_to_responses_input(
+            vec![Message::user(user_parts.to_string())],
+        );
+        let resp_parts = responses_input[0]["content"]
+            .as_array()
+            .expect("responses parts");
+        assert_eq!(
+            resp_parts[0],
+            json!({ "type": "input_text", "text": "Review attachments" })
+        );
+        assert_eq!(
+            resp_parts[1],
+            json!({ "type": "input_image", "image_url": "data:image/png;base64,iVBORw==", "detail": "auto" })
+        );
+        assert_eq!(
+            resp_parts[2],
+            json!({
+                "type": "input_file",
+                "filename": "report.pdf",
+                "file_data": "data:application/pdf;base64,JVBERi0="
+            })
+        );
+        assert_eq!(resp_parts[3]["type"], json!("input_text"));
+        assert!(resp_parts[3]["text"].as_str().unwrap().contains("audio"));
+        assert_eq!(resp_parts[4]["type"], json!("input_text"));
+        assert!(resp_parts[4]["text"].as_str().unwrap().contains("video"));
+    }
+
+    #[test]
+    fn omits_empty_tool_calls_preserves_empty_tool_error_and_avoids_spurious_space_item() {
+        let empty_tool_calls_assistant = Message {
+            role: "assistant".to_string(),
+            content: Some("Hello".to_string()),
+            reasoning_content: None,
+            thinking_signature: None,
+            tool_calls: Some(Vec::new()),
+            tool_call_id: None,
+            name: None,
+            is_error: None,
+            tool_image_attachments: None,
+            model_response_replay: None,
+        };
+        let empty_error_tool = Message {
+            role: "tool".to_string(),
+            content: Some(String::new()),
+            reasoning_content: None,
+            thinking_signature: None,
+            tool_calls: None,
+            tool_call_id: Some("call_err".to_string()),
+            name: Some("Run".to_string()),
+            is_error: Some(true),
+            tool_image_attachments: None,
+            model_response_replay: None,
+        };
+        let chat = OpenAIMessageConverter::convert_messages(vec![
+            empty_tool_calls_assistant,
+            empty_error_tool,
+        ]);
+        assert!(
+            chat[0].get("tool_calls").is_none(),
+            "empty tool_calls vec must not serialize as tool_calls: []"
+        );
+        assert_eq!(
+            chat[1]["content"],
+            json!("[TOOL ERROR] Tool execution failed")
+        );
+
+        let empty_text_with_tool = Message {
+            role: "assistant".to_string(),
+            content: Some(String::new()),
+            reasoning_content: None,
+            thinking_signature: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "call_1".to_string(),
+                name: "Read".to_string(),
+                arguments: json!({"path": "a.rs"}),
+                raw_arguments: None,
+            }]),
+            tool_call_id: None,
+            name: None,
+            is_error: None,
+            tool_image_attachments: None,
+            model_response_replay: None,
+        };
+        let (_, resp_input) =
+            OpenAIMessageConverter::convert_messages_to_responses_input(vec![empty_text_with_tool]);
+        assert_eq!(resp_input.len(), 1);
+        assert_eq!(resp_input[0]["type"], json!("function_call"));
     }
 }

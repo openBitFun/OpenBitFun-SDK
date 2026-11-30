@@ -85,7 +85,8 @@ pub use product_search::ProductSearchPort;
 #[cfg(feature = "ptc-runtime")]
 pub use ptc_tool::{
     PtcExecutionRequest, PtcExecutionResponse, PtcNestedToolCall, PtcRuntime,
-    PtcRuntimeAvailability, PtcToolBinding, PtcToolCallHandler, PtcToolSpecRequest,
+    PtcRuntimeAvailability, PtcSearchToolsRequest, PtcToolBinding, PtcToolCallHandler,
+    PtcToolSpecRequest,
 };
 #[cfg(feature = "script-tool-runtime")]
 pub use script_tool::{

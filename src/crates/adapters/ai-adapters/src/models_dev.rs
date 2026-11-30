@@ -1123,7 +1123,7 @@ fn adapter_fallback_descriptors(
             descriptors
         }
         "google" if support.effort && matches!(rule, ReasoningRule::Gemini3 { .. }) => {
-            let values = if matches!(rule, ReasoningRule::Gemini3 { minimal: true }) {
+            let mut values = if matches!(rule, ReasoningRule::Gemini3 { minimal: true }) {
                 vec![
                     Some("minimal".into()),
                     Some("low".into()),
@@ -1137,6 +1137,11 @@ fn adapter_fallback_descriptors(
                     Some("high".into()),
                 ]
             };
+            if crate::providers::reasoning::parse_gemini_major_version(&model_id)
+                .is_some_and(|major| major >= 4)
+            {
+                values.push(Some("xhigh".into()));
+            }
             effort_descriptors(&values, false, source, provider, model_id.as_str())
         }
         "google" if support.budget_tokens && matches!(rule, ReasoningRule::Gemini25 { .. }) => {

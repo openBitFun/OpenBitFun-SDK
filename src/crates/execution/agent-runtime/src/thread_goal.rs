@@ -165,7 +165,6 @@ pub fn budget_limit_prompt(goal: &ThreadGoal) -> String {
     render_template(
         BUDGET_LIMIT_PROMPT_TEMPLATE,
         &[
-            ("lifecycle_instructions", LIFECYCLE_PROMPT),
             ("objective", &escape_xml_text(goal.objective.trim())),
             ("tokens_used", &goal.tokens_used.to_string()),
             ("time_used_seconds", &goal.time_used_seconds.to_string()),

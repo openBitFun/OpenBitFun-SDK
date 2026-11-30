@@ -12,7 +12,55 @@ use crate::types::{
 };
 use anyhow::{anyhow, Result};
 use log::debug;
+use openbitfun_core_types::errors::AiProviderError;
 use reqwest::RequestBuilder;
+use std::io::{self, Write};
+
+const GEMINI_INLINE_REQUEST_LIMIT: usize = 20_000_000;
+
+#[derive(Default)]
+struct JsonByteCount(usize);
+
+impl Write for JsonByteCount {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn check_inline_request_size(url: &str, body: &serde_json::Value) -> Result<()> {
+    // Public Gemini / Google Cloud Code Assist endpoints enforce a 20 MB inline
+    // request ceiling including JSON framing and base64.
+    if !reqwest::Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && matches!(
+                url.host_str(),
+                Some(
+                    "generativelanguage.googleapis.com"
+                        | "cloudcode-pa.googleapis.com"
+                        | "daily-cloudcode-pa.sandbox.googleapis.com"
+                )
+            )
+    }) {
+        return Ok(());
+    }
+    let mut size = JsonByteCount::default();
+    serde_json::to_writer(&mut size, body)?;
+    if size.0 > GEMINI_INLINE_REQUEST_LIMIT {
+        return Err(AiProviderError::from_parts(
+            "The Gemini request exceeds the 20 MB inline request limit.".into(),
+            None,
+            None,
+            Some(413),
+        )
+        .into());
+    }
+    Ok(())
+}
 
 pub(crate) fn apply_headers(
     client: &AIClient,
@@ -160,6 +208,65 @@ fn compile_reasoning_action(
             );
             Ok(true)
         }
+        ReasoningPresetAction::Toggle { enabled }
+            if matches!(rule, ReasoningRule::Gemini25 { flash: false }) =>
+        {
+            // Gemini 2.5 Pro cannot disable thinking (`thinkingBudget: 0` is rejected).
+            if *enabled {
+                insert_generation_field(
+                    request_body,
+                    "thinkingConfig",
+                    serde_json::json!({
+                        "includeThoughts": true,
+                        "thinkingBudget": -1,
+                    }),
+                );
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        ReasoningPresetAction::Toggle { enabled: true }
+            if matches!(rule, ReasoningRule::Gemini3 { .. }) =>
+        {
+            let level =
+                reasoning::normalize_gemini_reasoning_effort(&model, "medium").unwrap_or("HIGH");
+            insert_generation_field(
+                request_body,
+                "thinkingConfig",
+                serde_json::json!({
+                    "includeThoughts": true,
+                    "thinkingLevel": level,
+                }),
+            );
+            Ok(true)
+        }
+        ReasoningPresetAction::Toggle { enabled: false }
+            if matches!(rule, ReasoningRule::Gemini3 { minimal: true }) =>
+        {
+            // Gemini 3+ / 4+ reject `thinkingBudget`; Flash/Lite models use `thinkingLevel: "MINIMAL"`.
+            insert_generation_field(
+                request_body,
+                "thinkingConfig",
+                serde_json::json!({
+                    "includeThoughts": false,
+                    "thinkingLevel": "MINIMAL",
+                }),
+            );
+            Ok(true)
+        }
+        ReasoningPresetAction::Toggle { enabled: false }
+            if matches!(rule, ReasoningRule::Gemini3 { minimal: false }) =>
+        {
+            // Gemini 3 Pro / Gemini 4 flagship models reject `thinkingBudget: 0` and cannot disable thinking.
+            Ok(false)
+        }
+        ReasoningPresetAction::BudgetTokens { .. }
+            if matches!(rule, ReasoningRule::Gemini3 { .. }) =>
+        {
+            // Gemini 3+ and Gemini 4 models reject `thinkingBudget` with 400 INVALID_ARGUMENT.
+            Ok(false)
+        }
         ReasoningPresetAction::Toggle { enabled } if is_generic_reasoning => {
             insert_generation_field(
                 request_body,
@@ -271,7 +378,7 @@ fn apply_response_format_translation(
                         insert_generation_field(
                             request_body,
                             "responseJsonSchema",
-                            GeminiMessageConverter::sanitize_schema(schema.clone()),
+                            GeminiMessageConverter::sanitize_json_schema(schema.clone()),
                         );
                     }
 
@@ -323,7 +430,7 @@ fn translate_extra_body(
         insert_generation_field(
             request_body,
             "responseJsonSchema",
-            GeminiMessageConverter::sanitize_schema(response_schema),
+            GeminiMessageConverter::sanitize_json_schema(response_schema),
         );
     }
 
@@ -334,7 +441,7 @@ fn translate_extra_body(
     }
 }
 
-fn try_build_request_body_with_context(
+pub(crate) fn try_build_request_body_with_context(
     client: &AIClient,
     system_instruction: Option<serde_json::Value>,
     contents: Vec<serde_json::Value>,
@@ -477,7 +584,7 @@ fn try_build_request_body_with_context(
         insert_generation_field(
             &mut request_body,
             "responseJsonSchema",
-            GeminiMessageConverter::sanitize_schema(schema.clone()),
+            GeminiMessageConverter::sanitize_json_schema(schema.clone()),
         );
     }
 
@@ -571,6 +678,7 @@ pub(crate) async fn send_stream(
         extra_body,
         request_context.as_ref(),
     )?;
+    check_inline_request_size(&url, &request_body)?;
     let idle_timeout = client.stream_options.idle_timeout;
     let ttft_timeout = client.stream_options.ttft_timeout;
 
@@ -594,6 +702,22 @@ pub(crate) async fn send_stream(
 mod tests {
     use super::*;
     use crate::providers::gemini::{code_assist, discovery};
+
+    #[test]
+    fn gemini_inline_request_limit_counts_serialized_json_only_on_public_api() {
+        let url =
+            "https://generativelanguage.googleapis.com/v1beta/models/test:streamGenerateContent";
+        let mut data = "a".repeat(GEMINI_INLINE_REQUEST_LIMIT - 2);
+        assert!(check_inline_request_size(url, &data.clone().into()).is_ok());
+        // A quote occupies two bytes when escaped in a JSON string.
+        data.pop();
+        data.push('"');
+        let body = data.into();
+        let error = check_inline_request_size(url, &body).unwrap_err();
+        let provider = error.downcast_ref::<AiProviderError>().unwrap();
+        assert_eq!(provider.http_status, Some(413));
+        assert!(check_inline_request_size("http://localhost:8080/gemini", &body).is_ok());
+    }
 
     fn api_key_client(base_url: &str) -> AIClient {
         AIClient::new(
@@ -713,5 +837,109 @@ mod tests {
             "Bearer synthetic-oauth-token"
         );
         assert!(!request.headers().contains_key("x-goog-api-key"));
+    }
+
+    #[test]
+    fn gemini_25_pro_toggle_false_never_emits_invalid_zero_thinking_budget() {
+        let mut client = api_key_client("https://generativelanguage.googleapis.com");
+        client.config.model = "gemini-2.5-pro".to_string();
+        client.config.format = "gemini".to_string();
+        client.selected_reasoning_preset = Some(ReasoningPresetDescriptor {
+            id: "off".to_string(),
+            label: "Off".to_string(),
+            order: 0,
+            actions: vec![ReasoningPresetAction::Toggle { enabled: false }],
+            source: openbitfun_core_types::ReasoningPresetSource::ModelConfig,
+            effective_effort: None,
+            execution_provider: Some("google".to_string()),
+            execution_model: Some("gemini-2.5-pro".to_string()),
+        });
+
+        let err = try_build_request_body(
+            &client,
+            None,
+            vec![serde_json::json!({"role": "user", "parts": [{"text": "hi"}]})],
+            None,
+            None,
+        )
+        .expect_err(
+            "gemini-2.5-pro must reject Toggle(false) instead of emitting thinkingBudget: 0",
+        );
+        assert!(err.to_string().contains("unsupported"));
+    }
+
+    #[test]
+    fn gemini_3_and_4_never_emit_thinking_budget_and_support_gemini_4_xhigh() {
+        let mut flash = api_key_client("https://generativelanguage.googleapis.com");
+        flash.config.model = "gemini-3.5-flash".to_string();
+        flash.config.format = "gemini".to_string();
+        flash.selected_reasoning_preset = Some(ReasoningPresetDescriptor {
+            id: "off".to_string(),
+            label: "Off".to_string(),
+            order: 0,
+            actions: vec![ReasoningPresetAction::Toggle { enabled: false }],
+            source: openbitfun_core_types::ReasoningPresetSource::ModelConfig,
+            effective_effort: None,
+            execution_provider: Some("google".to_string()),
+            execution_model: Some("gemini-3.5-flash".to_string()),
+        });
+        let flash_body = build_request_body(
+            &flash,
+            None,
+            vec![serde_json::json!({"role": "user", "parts": [{"text": "hi"}]})],
+            None,
+            None,
+        );
+        assert_eq!(
+            flash_body["generationConfig"]["thinkingConfig"],
+            serde_json::json!({ "includeThoughts": false, "thinkingLevel": "MINIMAL" })
+        );
+
+        let mut g4 = api_key_client("https://generativelanguage.googleapis.com");
+        g4.config.model = "gemini-4-hydrogen".to_string();
+        g4.config.format = "gemini".to_string();
+        g4.selected_reasoning_preset = Some(ReasoningPresetDescriptor {
+            id: "xhigh".to_string(),
+            label: "XHigh".to_string(),
+            order: 0,
+            actions: vec![ReasoningPresetAction::Effort {
+                value: "xhigh".to_string(),
+            }],
+            source: openbitfun_core_types::ReasoningPresetSource::ModelConfig,
+            effective_effort: None,
+            execution_provider: Some("google".to_string()),
+            execution_model: Some("gemini-4-hydrogen".to_string()),
+        });
+        let g4_body = build_request_body(
+            &g4,
+            None,
+            vec![serde_json::json!({"role": "user", "parts": [{"text": "hi"}]})],
+            None,
+            None,
+        );
+        assert_eq!(
+            g4_body["generationConfig"]["thinkingConfig"],
+            serde_json::json!({ "includeThoughts": true, "thinkingLevel": "XHIGH" })
+        );
+
+        // Gemini 4 rejects BudgetTokens rather than emitting invalid `thinkingBudget`.
+        g4.selected_reasoning_preset = Some(ReasoningPresetDescriptor {
+            id: "budget".to_string(),
+            label: "Budget".to_string(),
+            order: 0,
+            actions: vec![ReasoningPresetAction::BudgetTokens { value: 4096 }],
+            source: openbitfun_core_types::ReasoningPresetSource::ModelConfig,
+            effective_effort: None,
+            execution_provider: Some("google".to_string()),
+            execution_model: Some("gemini-4-hydrogen".to_string()),
+        });
+        assert!(try_build_request_body(
+            &g4,
+            None,
+            vec![serde_json::json!({"role": "user", "parts": [{"text": "hi"}]})],
+            None,
+            None,
+        )
+        .is_err());
     }
 }

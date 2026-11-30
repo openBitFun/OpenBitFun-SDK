@@ -101,9 +101,11 @@ pub fn build_acp_external_agent_tool_definition(
 pub fn acp_external_agent_tool_input_schema() -> Value {
     json!({
         "type": "object",
+        "x-property-order": ["prompt", "workspace_path", "timeout_seconds"],
         "properties": {
             "prompt": {
                 "type": "string",
+                "minLength": 1,
                 "description": "The task or question to send to the external ACP agent."
             },
             "workspace_path": {
@@ -117,6 +119,18 @@ pub fn acp_external_agent_tool_input_schema() -> Value {
             }
         },
         "required": ["prompt"],
+        "additionalProperties": false
+    })
+}
+
+pub fn acp_external_agent_tool_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "client_id": {"type": "string"},
+            "response": {"type": "string"}
+        },
+        "required": ["client_id", "response"],
         "additionalProperties": false
     })
 }

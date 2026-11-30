@@ -5,6 +5,150 @@ use crate::client::AIClient;
 use crate::types::{ReasoningPresetAction, ReasoningPresetDescriptor};
 use anyhow::{anyhow, Result};
 use reqwest::RequestBuilder;
+use serde::ser::{SerializeMap, SerializeSeq};
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::collections::HashSet;
+
+/// Wire serializer wrapper for provider request bodies that preserves intentional
+/// JSON Schema property ordering inside `tools` and `response_format` (`x-property-order`
+/// first, then `required` order, then remaining keys alphabetically) while leaving
+/// message arrays untouched. Strips internal `x-property-order` metadata before emission.
+pub(crate) struct OrderedRequestBody<'a>(pub(crate) &'a Value);
+
+impl<'a> OrderedRequestBody<'a> {
+    pub(crate) fn new(value: &'a Value) -> Self {
+        Self(value)
+    }
+}
+
+struct OrderedSchemaValue<'a>(&'a Value);
+
+struct OrderedPropertiesMap<'a>(&'a Map<String, Value>, Vec<&'a str>);
+
+impl Serialize for OrderedPropertiesMap<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        let mut emitted = HashSet::with_capacity(self.0.len());
+        for key in &self.1 {
+            if let Some((k, v)) = self.0.get_key_value(*key) {
+                if emitted.insert(k.as_str()) {
+                    map.serialize_entry(k, &OrderedSchemaValue(v))?;
+                }
+            }
+        }
+        for (k, v) in self.0 {
+            if emitted.insert(k.as_str()) {
+                map.serialize_entry(k, &OrderedSchemaValue(v))?;
+            }
+        }
+        map.end()
+    }
+}
+
+impl Serialize for OrderedSchemaValue<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self.0 {
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&OrderedSchemaValue(item))?;
+                }
+                seq.end()
+            }
+            Value::Object(obj) => {
+                let has_properties = obj.get("properties").is_some_and(Value::is_object);
+                let visible_len = obj.len() - usize::from(obj.contains_key("x-property-order"));
+                let mut map = serializer.serialize_map(Some(visible_len))?;
+                if has_properties {
+                    let prop_order: Vec<&str> = obj
+                        .get("x-property-order")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .chain(
+                            obj.get("required")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str),
+                        )
+                        .collect();
+                    const PRIORITY_KEYS: &[&str] =
+                        &["type", "description", "enum", "required", "properties"];
+                    let mut emitted = HashSet::with_capacity(visible_len);
+                    for key in PRIORITY_KEYS {
+                        if let Some((k, v)) = obj.get_key_value(*key) {
+                            emitted.insert(k.as_str());
+                            if *key == "properties" {
+                                if let Some(props) = v.as_object() {
+                                    map.serialize_entry(
+                                        k,
+                                        &OrderedPropertiesMap(props, prop_order.clone()),
+                                    )?;
+                                    continue;
+                                }
+                            }
+                            map.serialize_entry(k, &OrderedSchemaValue(v))?;
+                        }
+                    }
+                    for (k, v) in obj {
+                        if k == "x-property-order" || !emitted.insert(k.as_str()) {
+                            continue;
+                        }
+                        map.serialize_entry(k, &OrderedSchemaValue(v))?;
+                    }
+                } else {
+                    for (k, v) in obj {
+                        if k == "x-property-order" {
+                            continue;
+                        }
+                        map.serialize_entry(k, &OrderedSchemaValue(v))?;
+                    }
+                }
+                map.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+impl Serialize for OrderedRequestBody<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self.0 {
+            Value::Object(obj) => {
+                let mut map = serializer.serialize_map(Some(obj.len()))?;
+                for (k, v) in obj {
+                    if matches!(
+                        k.as_str(),
+                        "tools"
+                            | "response_format"
+                            | "request"
+                            | "text"
+                            | "output_config"
+                            | "generationConfig"
+                    ) {
+                        map.serialize_entry(k, &OrderedSchemaValue(v))?;
+                    } else {
+                        map.serialize_entry(k, v)?;
+                    }
+                }
+                map.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
 
 /// Internal execution identity for best-effort reasoning controls offered when
 /// neither models.dev nor a model-specific adapter projection has a preset.
@@ -186,7 +330,9 @@ pub(crate) fn apply_custom_headers(
 ) -> RequestBuilder {
     if let Some(custom_headers) = &client.config.custom_headers {
         if !custom_headers.is_empty() {
-            for (key, value) in custom_headers {
+            let mut sorted: Vec<(&String, &String)> = custom_headers.iter().collect();
+            sorted.sort_by(|(a, _), (b, _)| a.cmp(b));
+            for (key, value) in sorted {
                 if super::opencode::uses_free_zen(client)
                     && key.eq_ignore_ascii_case("x-opencode-request")
                 {
@@ -638,6 +784,7 @@ mod tests {
                         conversation_scope: None,
                         prompt_cache_route_key: Some("runtime-lineage".into()),
                         output_schema: Some(serde_json::json!({"type": "object"})),
+                        ..Default::default()
                     }),
                 ] {
                     assert_eq!(
@@ -696,6 +843,7 @@ mod tests {
                             conversation_scope: None,
                             prompt_cache_route_key: Some(" ".into()),
                             output_schema: Some(serde_json::json!({"type":"object"})),
+                            ..Default::default()
                         }),
                         Some(ModelRequestContext {
                             conversation_scope: None,
@@ -864,6 +1012,7 @@ mod tests {
                             conversation_scope: None,
                             prompt_cache_route_key: Some("  ".into()),
                             output_schema: Some(serde_json::json!({"type": "object"})),
+                            ..Default::default()
                         }),
                     ] {
                         let schema = initial
@@ -1063,5 +1212,40 @@ mod tests {
     fn request_body_logging_keeps_full_payload_when_sensitive_diagnostics_are_enabled() {
         assert!(should_log_full_request_body(true));
         assert!(!should_log_full_request_body(false));
+    }
+
+    #[test]
+    fn ordered_request_body_strips_property_order_across_all_schema_envelopes() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "x-property-order": ["zeta", "alpha"],
+            "properties": {
+                "alpha": { "type": "string" },
+                "zeta": { "type": "string" }
+            }
+        });
+        let body = serde_json::json!({
+            "text": { "format": { "type": "json_schema", "schema": schema.clone() } },
+            "output_config": { "format": { "type": "json_schema", "schema": schema.clone() } },
+            "generationConfig": { "responseJsonSchema": schema }
+        });
+
+        let wire =
+            serde_json::to_string(&super::OrderedRequestBody::new(&body)).expect("serialize");
+        assert!(
+            !wire.contains("x-property-order"),
+            "wire payload must never leak x-property-order: {wire}"
+        );
+        // Inside every schema envelope, `"zeta"` must serialize before `"alpha"`.
+        for marker in ["\"text\":", "\"output_config\":", "\"generationConfig\":"] {
+            let start = wire.find(marker).expect("envelope present");
+            let slice = &wire[start..];
+            let zeta_pos = slice.find("\"zeta\"").expect("zeta present");
+            let alpha_pos = slice.find("\"alpha\"").expect("alpha present");
+            assert!(
+                zeta_pos < alpha_pos,
+                "expected zeta before alpha inside {marker}, got {slice}"
+            );
+        }
     }
 }

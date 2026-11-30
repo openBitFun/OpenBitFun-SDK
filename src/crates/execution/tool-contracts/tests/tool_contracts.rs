@@ -432,9 +432,11 @@ fn acp_external_agent_bridge_preserves_tool_contract() {
         acp_external_agent_tool_input_schema(),
         json!({
             "type": "object",
+            "x-property-order": ["prompt", "workspace_path", "timeout_seconds"],
             "properties": {
                 "prompt": {
                     "type": "string",
+                    "minLength": 1,
                     "description": "The task or question to send to the external ACP agent."
                 },
                 "workspace_path": {
@@ -2896,7 +2898,7 @@ async fn contextual_manifest_resolver_preserves_runtime_visible_manifest_contrac
         .iter()
         .find(|tool| tool.name == "Read")
         .expect("expanded Read manifest");
-    assert_eq!(read.description, "Read description for agentic");
+    assert_eq!(read.description, "Read description for Standard");
     assert_eq!(read.parameters["properties"]["agent"]["const"], "Standard");
 
     assert!(!manifest

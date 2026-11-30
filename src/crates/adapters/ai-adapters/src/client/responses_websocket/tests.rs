@@ -581,13 +581,14 @@ fn tool_results_follow_exact_reasoning_phase_and_call_replay() {
 #[test]
 fn empty_reasoning_content_is_equivalent_to_absent_but_other_content_is_not() {
     let absent = json!({"type":"reasoning","summary":[],"encrypted_content":"opaque"});
-    let mut empty = absent.clone();
-    empty["content"] = json!([]);
-    assert_eq!(comparable(empty), comparable(absent.clone()));
+    for empty_val in [json!([]), json!(null)] {
+        let mut empty = absent.clone();
+        empty["content"] = empty_val;
+        assert_eq!(comparable(empty), comparable(absent.clone()));
+    }
 
     for content in [
         json!([{"type":"reasoning_text","text":"Preserve this"}]),
-        json!(null),
         json!({}),
         json!(""),
     ] {
@@ -637,4 +638,116 @@ fn reasoning_state_changes_still_require_full_context() {
         changed["input"][0][field] = value;
         assert!(incremental(&changed, &checkpoint).is_none(), "{field}");
     }
+}
+
+#[tokio::test]
+async fn websocket_frames_strip_property_order_and_match_http_ordered_body() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/responses", listener.local_addr().unwrap());
+    let captured_raw = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured = captured_raw.clone();
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        if let Some(Ok(Message::Text(text))) = socket.next().await {
+            captured.lock().unwrap().push(text.to_string());
+            let item = json!({
+                "type": "message",
+                "id": "msg_1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "ok", "annotations": [] }]
+            });
+            for event in [
+                json!({ "type": "response.created", "response": { "id": "resp_1", "model": "gpt-5.2" } }),
+                json!({ "type": "response.output_text.delta", "delta": "ok" }),
+                json!({ "type": "response.output_item.done", "output_index": 0, "item": item }),
+                json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_1",
+                        "output": [],
+                        "usage": { "input_tokens": 10, "output_tokens": 1, "total_tokens": 11 }
+                    }
+                }),
+            ] {
+                let _ = socket.send(Message::Text(event.to_string().into())).await;
+            }
+        }
+    });
+
+    let ws_client = AIClient::new(
+        serde_json::from_value(json!({
+            "name": "ws-fixture",
+            "base_url": url,
+            "request_url": url,
+            "api_key": "synthetic",
+            "model": "gpt-5.2",
+            "format": "responses",
+            "context_window": 128000,
+            "inline_think_in_text": false,
+            "skip_ssl_verify": false,
+            "responses": { "transport": "websocket", "context": "full" }
+        }))
+        .unwrap(),
+    );
+    let mut payload = json!({
+        "model": "gpt-5.2",
+        "input": [{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }],
+        "tools": [{
+            "type": "function",
+            "name": "Demo",
+            "parameters": {
+                "type": "object",
+                "x-property-order": ["second", "first"],
+                "properties": {
+                    "first": { "type": "string" },
+                    "second": { "type": "string" }
+                }
+            }
+        }],
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "out",
+                "schema": {
+                    "type": "object",
+                    "x-property-order": ["zeta", "alpha"],
+                    "properties": {
+                        "alpha": { "type": "string" },
+                        "zeta": { "type": "string" }
+                    }
+                }
+            }
+        }
+    });
+    let mut stream = send(&ws_client, payload.clone(), Some(context("ws-order")), None)
+        .await
+        .expect("ws send");
+    while let Some(ev) = stream.stream.next().await {
+        ev.expect("ws event");
+    }
+    server_task.abort();
+
+    let raw = captured_raw.lock().unwrap().pop().expect("captured frame");
+    assert!(
+        !raw.contains("x-property-order"),
+        "WS frame leaked x-property-order: {raw}"
+    );
+    assert!(
+        raw.find("\"second\"").unwrap() < raw.find("\"first\"").unwrap(),
+        "WS tool schema must honor x-property-order: {raw}"
+    );
+    assert!(
+        raw.find("\"zeta\"").unwrap() < raw.find("\"alpha\"").unwrap(),
+        "WS text.format.schema must honor x-property-order: {raw}"
+    );
+    // Exact byte parity with OrderedRequestBody (which HTTP SSE uses).
+    payload["type"] = json!("response.create");
+    payload["store"] = json!(false);
+    payload["include"] = json!(["reasoning.encrypted_content"]);
+    let expected =
+        serde_json::to_string(&crate::providers::shared::OrderedRequestBody::new(&payload))
+            .unwrap();
+    assert_eq!(raw, expected);
 }

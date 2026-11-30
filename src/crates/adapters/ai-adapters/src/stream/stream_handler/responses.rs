@@ -15,7 +15,7 @@ use openbitfun_core_types::ReasoningContentKind;
 use reqwest::Response;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -279,15 +279,42 @@ fn handle_function_call_output_item_done(
     let need_tail = tc.saw_any_delta
         && tc.args_so_far.len() < full_args.len()
         && full_args.starts_with(&tc.args_so_far);
+    let need_snapshot =
+        tc.saw_any_delta && !full_args.is_empty() && !full_args.starts_with(&tc.args_so_far);
 
-    if need_fallback_full || need_tail {
-        let delta = if need_fallback_full {
-            full_args.to_string()
+    if need_snapshot {
+        tc.args_so_far = full_args.to_string();
+        let (id, name) = if tc.sent_header {
+            (None, None)
         } else {
+            tc.sent_header = true;
+            (tc.call_id.clone(), tc.name.clone())
+        };
+        let unified_response = UnifiedResponse {
+            tool_call: Some(crate::stream::types::unified::UnifiedToolCall {
+                tool_call_index: Some(output_index),
+                id,
+                name,
+                arguments: Some(full_args.to_string()),
+                arguments_is_snapshot: true,
+            }),
+            ..Default::default()
+        };
+        emit_unified_response(timeout_controller, tx_event, stats, unified_response);
+    } else if need_fallback_full || need_tail || !tc.sent_header {
+        let delta = if need_fallback_full {
+            if full_args.is_empty() {
+                "{}".to_string()
+            } else {
+                full_args.to_string()
+            }
+        } else if need_tail {
             full_args[tc.args_so_far.len()..].to_string()
+        } else {
+            String::new()
         };
 
-        if !delta.is_empty() {
+        if !delta.is_empty() || !tc.sent_header {
             tc.args_so_far.push_str(&delta);
             let (id, name) = if tc.sent_header {
                 (None, None)
@@ -300,7 +327,7 @@ fn handle_function_call_output_item_done(
                     tool_call_index: Some(output_index),
                     id,
                     name,
-                    arguments: Some(delta),
+                    arguments: (!delta.is_empty()).then_some(delta),
                     arguments_is_snapshot: false,
                 }),
                 ..Default::default()
@@ -427,7 +454,8 @@ pub(crate) async fn handle_responses_events<'a>(
 ) -> bool {
     // Some providers close the stream after emitting the terminal event and may not send `[DONE]`.
     let mut received_finish_reason = false;
-    let mut received_text_delta = false;
+    let mut received_text_delta_indices: HashSet<usize> = HashSet::new();
+    let mut received_unindexed_text_delta = false;
     let mut saw_function_call = false;
     let mut tool_calls_by_output_index: HashMap<usize, InProgressToolCall> = HashMap::new();
     let mut tool_call_index_by_id: HashMap<String, usize> = HashMap::new();
@@ -589,9 +617,13 @@ pub(crate) async fn handle_responses_events<'a>(
                     }
                 }
             }
-            "response.output_text.delta" => {
+            "response.output_text.delta" | "response.refusal.delta" => {
                 if let Some(delta) = event.delta.filter(|delta| !delta.is_empty()) {
-                    received_text_delta = true;
+                    if let Some(idx) = event.output_index {
+                        received_text_delta_indices.insert(idx);
+                    } else {
+                        received_unindexed_text_delta = true;
+                    }
                     let unified_response = UnifiedResponse {
                         text: Some(delta),
                         ..Default::default()
@@ -685,7 +717,16 @@ pub(crate) async fn handle_responses_events<'a>(
                 if let Some(mut unified_response) =
                     parse_responses_output_item(item_value, event.output_index)
                 {
-                    if received_text_delta && unified_response.text.is_some() {
+                    let already_streamed_text = match event.output_index {
+                        Some(idx) => {
+                            received_text_delta_indices.contains(&idx)
+                                || received_unindexed_text_delta
+                        }
+                        None => {
+                            received_unindexed_text_delta || !received_text_delta_indices.is_empty()
+                        }
+                    };
+                    if already_streamed_text && unified_response.text.is_some() {
                         unified_response.text = None;
                     }
                     if unified_response.text.is_some() || unified_response.tool_call.is_some() {

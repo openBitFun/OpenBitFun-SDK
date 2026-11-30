@@ -49,6 +49,61 @@ fn wants_bearer_auth(url: &str) -> bool {
             && url.contains("/anthropic"))
 }
 
+const ANTHROPIC_FILES_API_BETA: &str = "files-api-2025-04-14";
+
+fn value_uses_files_api(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map
+                .get("source")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|s| s.get("type"))
+                .and_then(serde_json::Value::as_str)
+                == Some("file")
+            {
+                return true;
+            }
+            map.values().any(value_uses_files_api)
+        }
+        serde_json::Value::Array(items) => items.iter().any(value_uses_files_api),
+        _ => false,
+    }
+}
+
+pub(crate) fn apply_headers_for_body(
+    client: &AIClient,
+    builder: RequestBuilder,
+    url: &str,
+    request_body: &serde_json::Value,
+) -> RequestBuilder {
+    let mut builder = apply_headers(client, builder, url);
+    if value_uses_files_api(request_body) {
+        let existing = client
+            .config
+            .custom_headers
+            .as_ref()
+            .and_then(|headers| {
+                headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta"))
+                    .map(|(_, v)| v.as_str())
+            })
+            .unwrap_or("");
+        if !existing
+            .split(',')
+            .any(|token| token.trim().starts_with("files-api-"))
+        {
+            let merged = if existing.trim().is_empty() {
+                ANTHROPIC_FILES_API_BETA.to_string()
+            } else {
+                format!("{},{}", existing.trim(), ANTHROPIC_FILES_API_BETA)
+            };
+            builder = builder.header("anthropic-beta", merged);
+        }
+    }
+    builder
+}
+
 pub(crate) fn apply_headers(
     client: &AIClient,
     builder: RequestBuilder,
@@ -87,8 +142,39 @@ fn anthropic_supports_adaptive_reasoning(capability: AnthropicThinkingCapability
     )
 }
 
-fn default_anthropic_budget_tokens(max_tokens: u32) -> u32 {
-    10_000u32.min(max_tokens.saturating_mul(3) / 4).max(1)
+const ANTHROPIC_MIN_THINKING_BUDGET_TOKENS: u32 = 1024;
+
+fn default_anthropic_budget_tokens(max_tokens: u32) -> Option<u32> {
+    if max_tokens <= ANTHROPIC_MIN_THINKING_BUDGET_TOKENS {
+        return None;
+    }
+    let three_quarters = max_tokens.saturating_mul(3) / 4;
+    Some(
+        10_000u32
+            .min(three_quarters)
+            .max(ANTHROPIC_MIN_THINKING_BUDGET_TOKENS)
+            .min(max_tokens - 1),
+    )
+}
+
+fn manual_anthropic_budget_for_effort(effort: &str, max_tokens: u32) -> Option<u32> {
+    if max_tokens <= ANTHROPIC_MIN_THINKING_BUDGET_TOKENS {
+        return None;
+    }
+    let target = match effort.trim().to_ascii_lowercase().as_str() {
+        "minimal" | "low" => 2_048,
+        "medium" => 8_192,
+        "high" => 16_384,
+        "xhigh" | "max" => 32_000,
+        _ => 10_000,
+    };
+    let cap = (max_tokens - 1).min(max_tokens.saturating_mul(4) / 5);
+    Some(
+        target
+            .min(cap)
+            .max(ANTHROPIC_MIN_THINKING_BUDGET_TOKENS)
+            .min(max_tokens - 1),
+    )
 }
 
 fn anthropic_adaptive_effort(reasoning_effort: Option<&str>) -> &str {
@@ -102,9 +188,10 @@ fn apply_anthropic_adaptive_reasoning(
     reasoning_effort: Option<&str>,
 ) {
     request_body["thinking"] = serde_json::json!({ "type": "adaptive" });
-    request_body["output_config"] = serde_json::json!({
-        "effort": anthropic_adaptive_effort(reasoning_effort)
-    });
+    reasoning::set_anthropic_output_effort(
+        request_body,
+        anthropic_adaptive_effort(reasoning_effort),
+    );
 }
 
 fn compile_reasoning_action(
@@ -140,9 +227,7 @@ fn compile_reasoning_action(
             }
             ReasoningPresetAction::Toggle { enabled: false } => {
                 request_body["thinking"] = serde_json::json!({ "type": "disabled" });
-                request_body
-                    .as_object_mut()
-                    .map(|body| body.remove("output_config"));
+                reasoning::clear_anthropic_output_effort(request_body);
                 Ok(true)
             }
             ReasoningPresetAction::BudgetTokens { .. } => Ok(false),
@@ -236,11 +321,13 @@ fn compile_reasoning_action(
         ReasoningPresetAction::Effort { value }
             if matches!(capability, AnthropicThinkingCapability::ManualEffort) =>
         {
-            request_body["thinking"] = serde_json::json!({
-                "type": "enabled",
-                "budget_tokens": default_anthropic_budget_tokens(max_tokens)
-            });
-            request_body["output_config"] = serde_json::json!({ "effort": value });
+            if let Some(budget) = default_anthropic_budget_tokens(max_tokens) {
+                request_body["thinking"] = serde_json::json!({
+                    "type": "enabled",
+                    "budget_tokens": budget
+                });
+            }
+            reasoning::set_anthropic_output_effort(request_body, value);
             Ok(true)
         }
         ReasoningPresetAction::Effort { value }
@@ -249,14 +336,30 @@ fn compile_reasoning_action(
             apply_anthropic_adaptive_reasoning(request_body, Some(value));
             Ok(true)
         }
-        ReasoningPresetAction::Effort { value } => reasoning::compile_format_fallback(
-            ReasoningApiFormat::Anthropic,
-            &ReasoningPresetAction::Effort {
-                value: value.clone(),
-            },
-            request_body,
-            Some(max_tokens),
-        ),
+        ReasoningPresetAction::Effort { value } => {
+            if value.trim().is_empty() {
+                return Err(anyhow!("Anthropic reasoning effort must not be empty"));
+            }
+            if matches!(rule, ReasoningRule::Claude(_)) {
+                if let Some(budget) = manual_anthropic_budget_for_effort(value, max_tokens) {
+                    request_body["thinking"] = serde_json::json!({
+                        "type": "enabled",
+                        "budget_tokens": budget
+                    });
+                    reasoning::clear_anthropic_output_effort(request_body);
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            reasoning::compile_format_fallback(
+                ReasoningApiFormat::Anthropic,
+                &ReasoningPresetAction::Effort {
+                    value: value.clone(),
+                },
+                request_body,
+                Some(max_tokens),
+            )
+        }
         ReasoningPresetAction::Toggle { enabled: false }
             if !matches!(
                 capability,
@@ -265,19 +368,19 @@ fn compile_reasoning_action(
             ) =>
         {
             request_body["thinking"] = serde_json::json!({ "type": "disabled" });
-            request_body
-                .as_object_mut()
-                .map(|body| body.remove("output_config"));
+            reasoning::clear_anthropic_output_effort(request_body);
             Ok(true)
         }
         ReasoningPresetAction::Toggle { enabled: true } => {
             if anthropic_supports_adaptive_reasoning(capability) {
                 apply_anthropic_adaptive_reasoning(request_body, None);
-            } else {
+            } else if let Some(budget) = default_anthropic_budget_tokens(max_tokens) {
                 request_body["thinking"] = serde_json::json!({
                     "type": "enabled",
-                    "budget_tokens": default_anthropic_budget_tokens(max_tokens)
+                    "budget_tokens": budget
                 });
+            } else {
+                return Ok(false);
             }
             Ok(true)
         }
@@ -288,6 +391,13 @@ fn compile_reasoning_action(
                     | AnthropicThinkingCapability::AdaptiveDefaultNoDisabled
             ) =>
         {
+            if *value < ANTHROPIC_MIN_THINKING_BUDGET_TOKENS {
+                return Err(anyhow!(
+                    "Anthropic reasoning budget {} must be at least {}",
+                    value,
+                    ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
+                ));
+            }
             if *value >= max_tokens {
                 return Err(anyhow!(
                     "Anthropic reasoning budget {} must be less than max_tokens {}",
@@ -299,9 +409,7 @@ fn compile_reasoning_action(
                 "type": "enabled",
                 "budget_tokens": value
             });
-            request_body
-                .as_object_mut()
-                .map(|body| body.remove("output_config"));
+            reasoning::clear_anthropic_output_effort(request_body);
             Ok(true)
         }
         ReasoningPresetAction::Toggle { enabled: false }
@@ -414,6 +522,7 @@ fn try_build_request_body_with_context(
     }
 
     suspend_thinking_for_unsigned_tool_loop(&mut request_body, &model_name);
+    sanitize_sampling_params_for_thinking(&mut request_body);
 
     shared::log_request_body(
         "ai::anthropic_stream_request",
@@ -451,29 +560,46 @@ fn suspend_thinking_for_unsigned_tool_loop(request_body: &mut serde_json::Value,
     if !thinking_on {
         return;
     }
-    let Some(last_assistant) = request_body["messages"].as_array().and_then(|messages| {
-        messages
-            .iter()
-            .rev()
-            .find(|message| message["role"] == "assistant")
-    }) else {
+    // Inspect every assistant tool-use turn within the active tool loop (since
+    // the last non-tool_result user message) so an earlier unsigned assistant
+    // turn after failover also suspends thinking cleanly.
+    let Some(messages) = request_body["messages"].as_array() else {
         return;
     };
-    let blocks = last_assistant["content"].as_array();
-    let has_tool_use =
-        blocks.is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"));
-    let signed_start = blocks
-        .and_then(|blocks| blocks.first())
-        .is_some_and(|block| {
-            matches!(
-                block["type"].as_str(),
-                Some("thinking" | "redacted_thinking")
-            ) && block["signature"]
-                .as_str()
-                .is_some_and(|signature| !signature.is_empty())
-                || block["type"] == "redacted_thinking"
-        });
-    if !has_tool_use || signed_start {
+    let mut has_unsigned_tool_loop_assistant = false;
+    for message in messages.iter().rev() {
+        let role = message["role"].as_str().unwrap_or_default();
+        if role == "user" {
+            let is_tool_result_only = message["content"].as_array().is_some_and(|blocks| {
+                !blocks.is_empty() && blocks.iter().all(|block| block["type"] == "tool_result")
+            });
+            if !is_tool_result_only {
+                break;
+            }
+            continue;
+        }
+        if role == "assistant" {
+            let blocks = message["content"].as_array();
+            let has_tool_use =
+                blocks.is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"));
+            let signed_start = blocks
+                .and_then(|blocks| blocks.first())
+                .is_some_and(|block| {
+                    (matches!(
+                        block["type"].as_str(),
+                        Some("thinking" | "redacted_thinking")
+                    ) && block["signature"]
+                        .as_str()
+                        .is_some_and(|signature| !signature.is_empty()))
+                        || block["type"] == "redacted_thinking"
+                });
+            if has_tool_use && !signed_start {
+                has_unsigned_tool_loop_assistant = true;
+                break;
+            }
+        }
+    }
+    if !has_unsigned_tool_loop_assistant {
         return;
     }
     let Some(body) = request_body.as_object_mut() else {
@@ -500,6 +626,34 @@ fn suspend_thinking_for_unsigned_tool_loop(request_body: &mut serde_json::Value,
     }
 }
 
+/// Anthropic rejects non-default `temperature` (anything other than 1.0) and
+/// `top_p` outside [0.95, 1.0] when extended/adaptive thinking is enabled.
+fn sanitize_sampling_params_for_thinking(request_body: &mut serde_json::Value) {
+    let thinking_on = request_body["thinking"]["type"]
+        .as_str()
+        .is_some_and(|kind| kind != "disabled");
+    if !thinking_on {
+        return;
+    }
+    let Some(body) = request_body.as_object_mut() else {
+        return;
+    };
+    if body
+        .get("temperature")
+        .and_then(serde_json::Value::as_f64)
+        .is_some_and(|temp| (temp - 1.0).abs() > f64::EPSILON)
+    {
+        body.remove("temperature");
+    }
+    if body
+        .get("top_p")
+        .and_then(serde_json::Value::as_f64)
+        .is_some_and(|top_p| !(0.95..=1.0).contains(&top_p))
+    {
+        body.remove("top_p");
+    }
+}
+
 /// Anthropic only caches prompts that carry `cache_control`, and only writes
 /// cache entries at those breakpoints. Mark the end of the stable head
 /// (tools + system) so new sessions reuse it, and the last two messages so each
@@ -518,10 +672,7 @@ fn apply_prompt_cache_breakpoints(request_body: &mut serde_json::Value) {
         }
         return;
     }
-    if ["system", "tools", "messages"]
-        .iter()
-        .any(|key| body.get(*key).is_some_and(contains_cache_control))
-    {
+    if has_existing_cache_control_breakpoint(body) {
         return;
     }
 
@@ -543,6 +694,25 @@ fn apply_prompt_cache_breakpoints(request_body: &mut serde_json::Value) {
         .get_mut("messages")
         .and_then(serde_json::Value::as_array_mut)
     {
+        // Use the 4th allowed breakpoint at the end of the static prepended
+        // `<system_reminder>` prefix in messages[0] when followed by the user's
+        // turn text, so new sessions in the same workspace share KV cache across
+        // tools + system + deferred_tools + agents + runtime/user context.
+        if let Some(first_message) = messages.first_mut() {
+            if first_message
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                == Some("user")
+            {
+                if let Some(blocks) = first_message
+                    .get_mut("content")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    mark_static_reminder_prefix_breakpoint(blocks);
+                }
+            }
+        }
+
         for content in messages
             .iter_mut()
             .rev()
@@ -554,18 +724,89 @@ fn apply_prompt_cache_breakpoints(request_body: &mut serde_json::Value) {
     }
 }
 
+/// Mark the final leading static-scaffold `<system_reminder>` text block in
+/// `messages[0]` when at least one non-static block follows it (so this
+/// breakpoint stays anchored to the workspace/session scaffold rather than
+/// shifting onto volatile Turn-0 per-turn reminders, and stays within
+/// Anthropic's 4-breakpoint limit).
+fn mark_static_reminder_prefix_breakpoint(blocks: &mut [serde_json::Value]) -> bool {
+    const STATIC_SCAFFOLD_HEADINGS: &[&str] = &[
+        "# Deferred Tools",
+        "# Tool Calling Guide",
+        "# Skill Listing",
+        "# Agent Listing",
+        "# Runtime Context",
+        "# User Context",
+    ];
+    let mut last_reminder_idx = None;
+    for (idx, block) in blocks.iter().enumerate() {
+        let is_static_reminder = block.get("type").and_then(serde_json::Value::as_str)
+            == Some("text")
+            && block
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|text| {
+                    let trimmed = text.trim_start();
+                    let inner = trimmed
+                        .strip_prefix("<system_reminder>")
+                        .or_else(|| trimmed.strip_prefix("<system-reminder>"));
+                    inner.is_some_and(|body| {
+                        let body = body.trim_start();
+                        STATIC_SCAFFOLD_HEADINGS
+                            .iter()
+                            .any(|heading| body.starts_with(heading))
+                    })
+                });
+        if is_static_reminder {
+            last_reminder_idx = Some(idx);
+        } else {
+            break;
+        }
+    }
+
+    let Some(idx) = last_reminder_idx else {
+        return false;
+    };
+    if idx + 1 >= blocks.len() {
+        return false;
+    }
+    if let Some(block) = blocks[idx].as_object_mut() {
+        block.insert("cache_control".to_string(), ephemeral_cache_control());
+        return true;
+    }
+    false
+}
+
 fn ephemeral_cache_control() -> serde_json::Value {
     serde_json::json!({ "type": "ephemeral" })
 }
 
-fn contains_cache_control(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Object(map) => {
-            map.contains_key("cache_control") || map.values().any(contains_cache_control)
-        }
-        serde_json::Value::Array(items) => items.iter().any(contains_cache_control),
-        _ => false,
+/// Checks only actual Anthropic prompt-cache breakpoint slots (`system[]`,
+/// `tools[]`, and top-level content blocks in `messages[].content[]`). Never
+/// recurses into `tools[].input_schema` or `tool_use.input` payloads where a
+/// user/tool parameter merely happens to be named `cache_control`.
+fn has_existing_cache_control_breakpoint(
+    body: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let array_has_marker = |val: Option<&serde_json::Value>| -> bool {
+        val.and_then(serde_json::Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.as_object()
+                        .is_some_and(|obj| obj.contains_key("cache_control"))
+                })
+            })
+    };
+    if array_has_marker(body.get("system")) || array_has_marker(body.get("tools")) {
+        return true;
     }
+    body.get("messages")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|msg| array_has_marker(msg.get("content")))
+        })
 }
 
 /// Accepts the string or block-array forms of `system` and message `content`.
@@ -717,7 +958,7 @@ pub(crate) async fn send_stream(
         || {
             shared::apply_affinity_headers(
                 client,
-                apply_headers(client, client.client.post(&url), &url),
+                apply_headers_for_body(client, client.client.post(&url), &url, &request_body),
                 &url,
                 request_context.as_ref(),
             )
@@ -1246,5 +1487,150 @@ mod tests {
         for model in ["minimax-m3", "glm-5.2", "kimi-k3", "kimi-k2.7-code"] {
             assert_eq!(anthropic_thinking_capability(model), ManualOnly, "{model}");
         }
+    }
+
+    #[test]
+    fn cache_control_inside_tool_schema_or_tool_input_never_disables_prompt_caching() {
+        let client = cache_test_client();
+        let tools = Some(vec![serde_json::json!({
+            "name": "ConfigureHttp",
+            "description": "Configure HTTP headers",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "cache_control": { "type": "string" }
+                }
+            }
+        })]);
+        let messages = vec![
+            serde_json::json!({"role": "user", "content": [{"type": "text", "text": "Set header"}]}),
+            serde_json::json!({"role": "assistant", "content": [{
+                "type": "tool_use",
+                "id": "call_1",
+                "name": "ConfigureHttp",
+                "input": { "cache_control": "no-cache" }
+            }]}),
+            serde_json::json!({"role": "user", "content": [{
+                "type": "tool_result",
+                "tool_use_id": "call_1",
+                "content": "ok"
+            }]}),
+        ];
+
+        let body = build_request_body(
+            &client,
+            &client.config.request_url,
+            Some("System prompt".to_string()),
+            messages,
+            tools,
+            None,
+        );
+
+        let markers = cache_markers(&body);
+        assert!(
+            markers.contains(&"/system/0".to_string()),
+            "expected system cache breakpoint despite schema/input cache_control fields: {markers:?}"
+        );
+        assert!(
+            markers.contains(&"/messages/2/content/0".to_string()),
+            "expected trailing message cache breakpoint: {markers:?}"
+        );
+    }
+
+    #[test]
+    fn thinking_strips_incompatible_sampling_params_and_preserves_output_schema() {
+        let mut client = cache_test_client();
+        client.config.model = "claude-sonnet-4-20250514".to_string();
+        client.config.max_tokens = Some(16_000);
+        client.config.temperature = Some(0.4);
+        client.config.top_p = Some(0.8);
+        client.selected_reasoning_preset = Some(ReasoningPresetDescriptor {
+            id: "claude-effort".to_string(),
+            label: "High".to_string(),
+            order: 0,
+            source: openbitfun_core_types::ReasoningPresetSource::ModelConfig,
+            effective_effort: None,
+            execution_provider: Some("anthropic".to_string()),
+            execution_model: Some("claude-sonnet-4-20250514".to_string()),
+            actions: vec![ReasoningPresetAction::Effort {
+                value: "high".to_string(),
+            }],
+        });
+
+        let context = ModelRequestContext {
+            output_schema: Some(serde_json::json!({
+                "type": "object",
+                "properties": { "ok": { "type": "boolean" } },
+                "required": ["ok"]
+            })),
+            ..Default::default()
+        };
+
+        let body = try_build_request_body_with_context(
+            &client,
+            &client.config.request_url,
+            Some("System".to_string()),
+            vec![serde_json::json!({"role": "user", "content": [{"type": "text", "text": "Hi"}]})],
+            None,
+            Some(serde_json::json!({ "temperature": 0.4, "top_p": 0.8 })),
+            Some(&context),
+        )
+        .expect("builds request");
+
+        // Claude 4.0 (20250514) is ManualOnly: effort maps to enabled + budget_tokens, never adaptive.
+        assert_eq!(body["thinking"]["type"], "enabled");
+        let budget = body["thinking"]["budget_tokens"]
+            .as_u64()
+            .expect("budget_tokens");
+        assert!((1024..16_000).contains(&budget));
+        // Incompatible temperature and top_p are stripped when thinking is active.
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("top_p").is_none());
+        // output_config.format survives clearing output_config.effort.
+        assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+        assert!(body["output_config"].get("effort").is_none());
+    }
+
+    #[test]
+    fn static_reminder_breakpoint_stops_before_volatile_turn0_reminders() {
+        let client = cache_test_client();
+        let messages = vec![
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "<system_reminder>\n# Runtime Context\nlocal\n</system_reminder>"},
+                    {"type": "text", "text": "<system_reminder>\n# User Context\nworkspace\n</system_reminder>"},
+                    {"type": "text", "text": "<system_reminder>\nUser mentioned @src/foo.rs\n</system_reminder>"},
+                    {"type": "text", "text": "Fix the bug"}
+                ]
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Working on it."}]
+            }),
+            serde_json::json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "Thanks"}]
+            }),
+        ];
+
+        let body = build_request_body(
+            &client,
+            &client.config.request_url,
+            Some("System".to_string()),
+            messages,
+            cache_test_tools(),
+            None,
+        );
+
+        let markers = cache_markers(&body);
+        assert!(
+            markers.contains(&"/messages/0/content/1".to_string()),
+            "expected breakpoint on # User Context (block 1), got: {markers:?}"
+        );
+        assert!(
+            !markers.contains(&"/messages/0/content/2".to_string()),
+            "breakpoint must not shift onto volatile Turn-0 reminder (block 2): {markers:?}"
+        );
     }
 }

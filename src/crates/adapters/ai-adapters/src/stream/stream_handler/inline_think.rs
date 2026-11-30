@@ -128,15 +128,20 @@ impl InlineThinkParser {
             return vec![response];
         }
 
+        // Permanently disable inline `<think>` tag scraping as soon as the stream
+        // emits native reasoning or a thinking signature (even when `text` is None),
+        // preventing subsequent text blocks that quote `<think>` from appending into
+        // `reasoning_content` and corrupting signed thinking blocks (e.g. Anthropic).
+        if response.reasoning_content.is_some() || response.thinking_signature.is_some() {
+            self.activation = InlineThinkActivation::Disabled;
+            return vec![response];
+        }
+
         let Some(text) = response.text.take() else {
             return vec![response];
         };
 
-        // Respect providers that already emit native reasoning chunks.
-        if response.reasoning_content.is_some()
-            || response.tool_call.is_some()
-            || response.thinking_signature.is_some()
-        {
+        if response.tool_call.is_some() {
             response.text = Some(text);
             return vec![response];
         }

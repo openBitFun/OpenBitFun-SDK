@@ -4,22 +4,12 @@ use openbitfun_core_types::{SessionExecutionTarget, SessionExecutionTargetKind};
 use serde::{Deserialize, Serialize};
 
 const SKILL_LISTING_TITLE: &str = "# Skill Listing";
-const SKILL_LISTING_GUIDANCE: &str = r#"A skill is a set of instructions provided through a `SKILL.md` source.
-If the user names a skill (with `[$SkillName]` or plain text) OR the task clearly matches a skill's description shown below, you must use that skill for that turn. Multiple mentions mean use them all. Do not carry skills across turns unless re-mentioned.
-Load a matching skill before your first user-facing update or choice of output format, so its communication and presentation instructions apply from the start.
-Select the deliverable before selecting a skill. A request to build a webpage, website, standalone file, or project component goes to the file/project workflow, even when its subject is a simulation, clock, chart, or map. Use an in-chat preview of a webpage only when that is the requested deliverable. On a reader supporting FlowChat inline figures, for a self-contained moving object, simulation, map, or interactive tool with no file or project destination, load visualize directly when listed and show the result in the conversation. For a mobile or bot file-delivery channel, follow its downloadable-file instructions instead. A figure based entirely on the request, such as a city map, needs no workspace inspection.
-Below is the list of skills that can be used with the Skill tool. Each entry includes a name and description"#;
+const SKILL_LISTING_GUIDANCE: &str = r#"Skills provide specialized instructions from `SKILL.md` sources.
+If the user names a skill (`[$SkillName]` or plain text) or the task clearly matches a skill below, load it with the `Skill` tool before your first user-facing update. Multiple mentions mean load all of them; do not carry skills across turns unless re-mentioned."#;
 const AGENT_LISTING_TITLE: &str = "# Agent Listing";
-const AGENT_LISTING_GUIDANCE: &str = "Available agent types for the AgentSpawn tool:";
-const TOOL_CALLING_GUIDANCE_TITLE: &str = "# Tool Calling Guide";
-const TOOL_CALLING_GUIDANCE: &str = "You can access two types of tools.";
-const DIRECT_TOOL_LISTING_TITLE: &str = "## Direct tools";
-const DIRECT_TOOL_LISTING_GUIDANCE: &str = r#"Their definitions are already available. You can call them directly.
-Each entry below is a directly callable tool name."#;
-const DEFERRED_TOOL_LISTING_TITLE: &str = "## Deferred tools";
-const DEFERRED_TOOL_LISTING_GUIDANCE: &str = r#"Their definitions are not loaded at the start of the conversation.
-Use GetToolSpec to read a deferred tool's full definition before invoking it through CallDeferredTool. Reuse it while the successful GetToolSpec result remains in the current context. If compaction or truncation removed that result, load it again; a summary or a past call does not keep the definition loaded.
-Each entry below is a deferred tool name with an optional short description."#;
+const AGENT_LISTING_GUIDANCE: &str = "Available agent types for `AgentSpawn`:";
+const DEFERRED_TOOL_LISTING_TITLE: &str = "# Deferred Tools";
+const DEFERRED_TOOL_LISTING_GUIDANCE: &str = r#"These tools are not loaded upfront. Call `GetToolSpec` to read a deferred tool's full schema before invoking it with `CallDeferredTool`; reload if compaction or truncation removed the schema."#;
 
 pub fn render_direct_tool_listing_body<'a>(
     tool_names: impl IntoIterator<Item = &'a str>,
@@ -93,6 +83,8 @@ pub struct RuntimeContextNeeds {
     /// the prominent "Local OpenBitFun client OS" block that belongs to desktop
     /// automation.
     pub control_hub: bool,
+    /// `MiniAppBrowser` is available in the active host/agent tool manifest.
+    pub miniapp_browser: bool,
 }
 
 impl RuntimeContextNeeds {
@@ -121,6 +113,9 @@ impl RuntimeContextNeeds {
                 "ControlHub" => {
                     needs.control_hub = true;
                 }
+                "MiniAppBrowser" => {
+                    needs.miniapp_browser = true;
+                }
                 _ => {}
             }
         }
@@ -133,6 +128,19 @@ impl RuntimeContextNeeds {
             && !self.exec_control
             && !self.computer_use
             && !self.control_hub
+            && !self.miniapp_browser
+    }
+
+    pub fn cache_key_suffix(self) -> String {
+        format!(
+            "ws:{}|ec:{}|ex:{}|cu:{}|ch:{}|mb:{}",
+            u8::from(self.workspace_tools),
+            u8::from(self.exec_command),
+            u8::from(self.exec_control),
+            u8::from(self.computer_use),
+            u8::from(self.control_hub),
+            u8::from(self.miniapp_browser),
+        )
     }
 }
 
@@ -144,6 +152,13 @@ pub struct RuntimeShellFacts {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeepResearchSessionHints {
+    pub session_id: String,
+    pub work_dir_relative: String,
+    pub report_link: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeContextFacts {
     pub needs: RuntimeContextNeeds,
     pub host_os: String,
@@ -152,10 +167,12 @@ pub struct RuntimeContextFacts {
     pub remote_execution: Option<RemoteExecutionHints>,
     pub local_shell: Option<RuntimeShellFacts>,
     pub supports_image_understanding: Option<bool>,
+    pub terminal_transcript_guide_path: Option<String>,
+    pub deep_research_session: Option<DeepResearchSessionHints>,
 }
 
 pub fn render_runtime_context_reminder(facts: &RuntimeContextFacts) -> Option<String> {
-    if facts.needs.is_empty() {
+    if facts.needs.is_empty() && facts.deep_research_session.is_none() {
         return None;
     }
 
@@ -208,6 +225,35 @@ pub fn render_runtime_context_reminder(facts: &RuntimeContextFacts) -> Option<St
     );
     push_runtime_context_section(&mut lines, "ExecControl", exec_control_lines);
 
+    if let Some(guide_path) = facts
+        .terminal_transcript_guide_path
+        .as_deref()
+        .filter(|_| facts.needs.exec_command && facts.remote_execution.is_none())
+    {
+        push_runtime_context_section(
+            &mut lines,
+            "User Terminal History",
+            vec![format!(
+                "- Consult only when missing terminal evidence matters (e.g., when the user references a prior command or terminal output, or reports a build, test, script, or process problem without enough output). Do not inspect it routinely. Transcript guide: `{guide_path}`"
+            )],
+        );
+    }
+
+    if let Some(research) = &facts.deep_research_session {
+        push_runtime_context_section(
+            &mut lines,
+            "Research Session",
+            vec![
+                format!("- SESSION_ID: `{}`", research.session_id),
+                format!(
+                    "- WORK_DIR (relative to workspace root): `{}`",
+                    research.work_dir_relative
+                ),
+                format!("- REPORT_LINK: `{}`", research.report_link),
+            ],
+        );
+    }
+
     if facts.needs.computer_use {
         let mut local_client_lines = Vec::new();
         if facts.remote_execution.is_some() && facts.needs.workspace_tools {
@@ -244,6 +290,10 @@ pub fn render_runtime_context_reminder(facts: &RuntimeContextFacts) -> Option<St
                 control_hub_browser_text_only_guidance(),
             );
         }
+    }
+
+    if lines.len() <= 1 {
+        return None;
     }
 
     Some(lines.join("\n"))
@@ -654,17 +704,10 @@ impl ToolListingSections {
         self.deferred_tool_listing
             .as_deref()
             .map(|deferred_tool_listing| {
-                let direct_tool_listing = self.direct_tool_listing.as_deref().unwrap_or_default();
-                format!(
-                    "{}\n{}\n\n{}\n{}\n\n{}\n\n{}\n{}\n\n{}",
-                    TOOL_CALLING_GUIDANCE_TITLE,
-                    TOOL_CALLING_GUIDANCE,
-                    DIRECT_TOOL_LISTING_TITLE,
-                    DIRECT_TOOL_LISTING_GUIDANCE,
-                    direct_tool_listing.trim(),
+                Self::render_section(
                     DEFERRED_TOOL_LISTING_TITLE,
-                    DEFERRED_TOOL_LISTING_GUIDANCE,
-                    deferred_tool_listing.trim(),
+                    deferred_tool_listing,
+                    Some(DEFERRED_TOOL_LISTING_GUIDANCE),
                 )
             })
     }

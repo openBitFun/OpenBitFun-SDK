@@ -347,6 +347,9 @@ struct StreamContext {
     reasoning_content_present: bool,
     /// Signature of Anthropic extended thinking (passed back in multi-turn conversations)
     thinking_signature: Option<String>,
+    /// True once a tool call part (e.g. Gemini `functionCall`) has locked its
+    /// `thoughtSignature`, preventing trailing non-tool parts from overwriting it.
+    tool_call_thinking_signature_locked: bool,
     full_text: String,
     hidden_text_blocks: Vec<HiddenTextBlock>,
     hidden_text_parser: HiddenTextStreamParser,
@@ -398,6 +401,7 @@ impl StreamContext {
             full_reasoning_summary: String::new(),
             reasoning_content_present: false,
             thinking_signature: None,
+            tool_call_thinking_signature_locked: false,
             full_text: String::new(),
             hidden_text_blocks: Vec::new(),
             hidden_text_parser: HiddenTextStreamParser::new(options.hidden_text_tags.clone()),
@@ -1339,11 +1343,20 @@ impl StreamProcessor {
                         ctx.response_model = Some(model);
                     }
 
-                    // Handle thinking_signature
+                    // Handle thinking_signature: preserve the first tool-call-bound signature
+                    // (e.g. Gemini 3 `functionCall.thoughtSignature`) so trailing text/empty
+                    // parts carrying a separate signature cannot overwrite it.
                     if let Some(signature) = thinking_signature {
                         if !signature.is_empty() {
                             ctx.reasoning_content_present = true;
-                            ctx.thinking_signature = Some(signature);
+                            if tool_call.is_some() {
+                                if !ctx.tool_call_thinking_signature_locked {
+                                    ctx.thinking_signature = Some(signature);
+                                    ctx.tool_call_thinking_signature_locked = true;
+                                }
+                            } else if !ctx.tool_call_thinking_signature_locked {
+                                ctx.thinking_signature = Some(signature);
+                            }
                             trace!("Received thinking_signature");
                         }
                     }

@@ -38,22 +38,11 @@ pub(crate) fn is_codex_chatgpt_endpoint(request_url: &str) -> bool {
 }
 
 fn attach_tools(request_body: &mut Value, tools: Option<Vec<Value>>) {
-    if let Some(tools) = tools {
-        let names: Vec<String> = tools
-            .iter()
-            .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(str::to_string))
-            .collect();
-        shared::log_tool_names(TARGET, names);
-        if !tools.is_empty() {
-            request_body["tools"] = Value::Array(tools);
-            if request_body.get("tool_choice").is_none() {
-                request_body["tool_choice"] = Value::String("auto".to_string());
-            }
-            // Mirror hermes-agent / codex CLI: parallel tool calls allowed.
-            if request_body.get("parallel_tool_calls").is_none() {
-                request_body["parallel_tool_calls"] = Value::Bool(true);
-            }
-        }
+    let has_tools = tools.as_ref().is_some_and(|list| !list.is_empty());
+    common::attach_tools(request_body, tools, TARGET);
+    if has_tools && request_body.get("parallel_tool_calls").is_none() {
+        // Mirror hermes-agent / codex CLI: parallel tool calls allowed.
+        request_body["parallel_tool_calls"] = Value::Bool(true);
     }
 }
 
@@ -125,11 +114,17 @@ fn try_build_request_body_with_context(
     let compile = |action: &ReasoningPresetAction, body: &mut Value| -> Result<bool> {
         match action {
             ReasoningPresetAction::Effort { value } => {
-                body["reasoning"] = json!({
-                    "effort": clamp_reasoning_effort(value.trim()),
-                    "summary": "auto"
-                });
-                body["include"] = json!(["reasoning.encrypted_content"]);
+                let effort = clamp_reasoning_effort(value.trim());
+                if effort.eq_ignore_ascii_case("none") {
+                    body["reasoning"] = json!({ "effort": "none" });
+                    body["include"] = json!([]);
+                } else {
+                    body["reasoning"] = json!({
+                        "effort": effort,
+                        "summary": "auto"
+                    });
+                    body["include"] = json!(["reasoning.encrypted_content"]);
+                }
                 Ok(true)
             }
             ReasoningPresetAction::Toggle { enabled: false } => {
@@ -184,6 +179,7 @@ fn try_build_request_body_with_context(
         shared::apply_reasoning_actions(preset, &mut body, protected_keys, &[], compile)?;
     }
 
+    common::ensure_reasoning_summary_opt_in(&mut body);
     attach_tools(&mut body, tools_flat);
     if client.subscription_provider_key() == Some("codex")
         && shared::is_https_endpoint(
@@ -212,7 +208,7 @@ fn try_build_request_body_with_context(
             .map(str::trim)
             .filter(|key| !key.is_empty())
         {
-            body["prompt_cache_key"] = json!(key);
+            body["prompt_cache_key"] = json!(common::clamp_prompt_cache_key(key));
         }
     }
 
@@ -278,6 +274,14 @@ pub(crate) async fn send_stream(
         .await;
     }
 
+    let expected_prompt_cache_key_hash = request_body
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(|key| {
+            use sha2::{Digest, Sha256};
+            let digest = hex::encode(Sha256::digest(key.as_bytes()));
+            digest[..12.min(digest.len())].to_string()
+        });
     execute_sse_request(
         Some(client),
         "Codex ChatGPT Responses API",
@@ -301,7 +305,7 @@ pub(crate) async fn send_stream(
                 tx_raw,
                 remaining_ttft_timeout,
                 idle_timeout,
-                None,
+                expected_prompt_cache_key_hash.clone(),
             )
         },
     )

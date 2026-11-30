@@ -168,10 +168,18 @@ pub fn render_mcp_tool_bridge_result_message(title: &str, rendered_result: &str)
 }
 
 pub fn build_mcp_tool_bridge_result(data: Value, result_for_assistant: String) -> ToolResult {
+    build_mcp_tool_bridge_result_with_images(data, result_for_assistant, None)
+}
+
+pub fn build_mcp_tool_bridge_result_with_images(
+    data: Value,
+    result_for_assistant: String,
+    image_attachments: Option<Vec<openbitfun_core_types::ToolImageAttachment>>,
+) -> ToolResult {
     ToolResult::Result {
         data,
         result_for_assistant: Some(result_for_assistant),
-        image_attachments: None,
+        image_attachments: image_attachments.filter(|images| !images.is_empty()),
     }
 }
 
