@@ -272,10 +272,10 @@ pub struct SessionConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub permission_mode: Option<PermissionMode>,
-    /// Frozen tool presentation for this session. Legacy sessions default to
-    /// native tool calls when this field is absent on disk.
-    #[serde(default, skip_serializing_if = "ToolPresentationMode::is_native")]
-    pub tool_presentation_mode: ToolPresentationMode,
+    /// None follows the runtime default until the first user submission.
+    /// Some, including Native, is an explicit or already bound mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_presentation_mode: Option<ToolPresentationMode>,
     /// Whether this child session accepts another delegated turn.
     #[serde(default, skip_serializing_if = "is_reusable_continuation_policy")]
     pub continuation_policy: SessionContinuationPolicy,
@@ -356,7 +356,7 @@ impl Default for SessionConfig {
             reasoning_preset: None,
             context_window_override: None,
             permission_mode: None,
-            tool_presentation_mode: ToolPresentationMode::default(),
+            tool_presentation_mode: None,
             continuation_policy: SessionContinuationPolicy::default(),
             model_binding_policy: SessionModelBindingPolicy::default(),
             model_binding_fingerprint: None,
@@ -587,7 +587,7 @@ mod tests {
         assert!(config.remote_ssh_host.is_none());
         assert!(config.model_id.is_none());
         assert!(config.reasoning_preset.is_none());
-        assert_eq!(config.tool_presentation_mode, ToolPresentationMode::Native);
+        assert_eq!(config.tool_presentation_mode, None);
         assert_eq!(
             config.continuation_policy,
             SessionContinuationPolicy::Reusable
@@ -601,22 +601,25 @@ mod tests {
     }
 
     #[test]
-    fn session_tool_presentation_mode_is_frozen_and_legacy_data_defaults_native() {
-        let config = SessionConfig {
-            tool_presentation_mode: ToolPresentationMode::Ptc,
-            ..SessionConfig::default()
-        };
-        let mut serialized = serde_json::to_value(&config).expect("serialize session config");
-        assert_eq!(serialized["tool_presentation_mode"], "ptc");
-        let restored: SessionConfig = serde_json::from_value(serialized.clone()).unwrap();
-        assert_eq!(restored.tool_presentation_mode, ToolPresentationMode::Ptc);
-
-        serialized
-            .as_object_mut()
-            .expect("session config object")
-            .remove("tool_presentation_mode");
-        let legacy: SessionConfig = serde_json::from_value(serialized).unwrap();
-        assert_eq!(legacy.tool_presentation_mode, ToolPresentationMode::Native);
+    fn pending_and_bound_tool_presentation_modes_round_trip() {
+        for mode in [
+            None,
+            Some(ToolPresentationMode::Native),
+            Some(ToolPresentationMode::Ptc),
+            Some(ToolPresentationMode::PtcPython),
+        ] {
+            let config = SessionConfig {
+                tool_presentation_mode: mode,
+                ..SessionConfig::default()
+            };
+            let encoded = serde_json::to_value(&config).unwrap();
+            assert_eq!(
+                encoded.get("tool_presentation_mode"),
+                mode.map(|m| serde_json::to_value(m).unwrap()).as_ref()
+            );
+            let restored: SessionConfig = serde_json::from_value(encoded).unwrap();
+            assert_eq!(restored.tool_presentation_mode, mode);
+        }
     }
 
     #[test]

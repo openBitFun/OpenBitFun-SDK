@@ -30,10 +30,22 @@ pub struct AgentSessionCreateRequest {
     pub metadata: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Controller-local interaction state for the workspace's open-blank-session intent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlankSessionPreference {
+    #[serde(default)]
+    pub preferred_session_id: Option<String>,
+    #[serde(default)]
+    pub excluded_session_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSessionCreateResult {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reused: bool,
     pub session_id: String,
     #[serde(default)]
     pub session_name: String,
@@ -57,6 +69,7 @@ impl AgentSessionCreateResult {
         agent_type: impl Into<String>,
     ) -> Self {
         Self {
+            reused: false,
             session_id: session_id.into(),
             session_name: session_name.into(),
             agent_type: agent_type.into(),

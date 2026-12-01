@@ -1,12 +1,19 @@
 //! Image generation over an explicit protocol dialect.
 //!
-//! The dialect alone decides the endpoint, request body shape, size syntax and
-//! response parsing, so a new provider is a new dialect arm rather than a new
+//! The dialect and resolved endpoint decide the protocol without changing the
 //! transport. This module deliberately does not know the persisted config shape:
 //! callers resolve one configured service into [`ImageGenerationTarget`].
 //!
 //! Results always come back as decoded bytes. Several providers hand back
 //! short-lived URLs (DashScope: 24 hours), so persisting them is the caller's job.
+
+mod catalog;
+mod jobs;
+#[cfg(test)]
+mod provider_tests;
+mod providers;
+
+pub use catalog::{image_provider_presets, ImageProviderPreset, ImageProviderTarget};
 
 use crate::client::AIClient;
 use crate::types::ProxyConfig;
@@ -55,6 +62,9 @@ pub struct ImageGenerationTarget<'a> {
     /// `Some("replace")` sends only the custom headers.
     pub custom_headers_mode: Option<&'a str>,
     pub skip_ssl_verify: bool,
+    pub num_inference_steps: Option<u32>,
+    pub guidance_scale: Option<f64>,
+    pub provider: Option<ImageProviderTarget<'a>>,
     pub proxy: Option<ProxyConfig>,
 }
 
@@ -81,6 +91,8 @@ pub struct ImageGenerationRequest {
     pub watermark: Option<bool>,
     pub prompt_extend: Option<bool>,
     pub seed: Option<i64>,
+    pub aspect_ratio: Option<String>,
+    pub resolution: Option<String>,
 }
 
 /// One decoded image.
@@ -261,6 +273,38 @@ fn openai_body(target: &ImageGenerationTarget<'_>, request: &ImageGenerationRequ
     body
 }
 
+/// Existing SiliconFlow configurations use the OpenAI Images dialect. Select
+/// the native wire format on its official API hosts without migrating them.
+fn uses_siliconflow_images(dialect: ImageDialect, url: &str) -> bool {
+    dialect == ImageDialect::OpenAiImages
+        && reqwest::Url::parse(url).is_ok_and(|url| {
+            matches!(
+                url.host_str(),
+                Some("api.siliconflow.cn" | "api.siliconflow.com")
+            )
+        })
+}
+
+fn siliconflow_body(target: &ImageGenerationTarget<'_>, request: &ImageGenerationRequest) -> Value {
+    let mut body = json!({ "model": target.model, "prompt": request.prompt });
+    if let Some(size) = request.size.as_deref() {
+        body["image_size"] = json!(normalize_size(size, 'x'));
+    }
+    if let Some(negative_prompt) = request.negative_prompt.as_deref() {
+        body["negative_prompt"] = json!(negative_prompt);
+    }
+    if let Some(seed) = request.seed {
+        body["seed"] = json!(seed);
+    }
+    if let Some(steps) = target.num_inference_steps {
+        body["num_inference_steps"] = json!(steps);
+    }
+    if let Some(scale) = target.guidance_scale {
+        body["guidance_scale"] = json!(scale);
+    }
+    body
+}
+
 /// DashScope native Qwen-Image body.
 fn dashscope_body(target: &ImageGenerationTarget<'_>, request: &ImageGenerationRequest) -> Value {
     let mut parameters = Map::new();
@@ -327,10 +371,14 @@ enum ImageSource {
 }
 
 fn parse_openai_images(value: &Value) -> Result<Vec<ImageSource>, ImageGenerationError> {
-    let Some(data) = value.get("data").and_then(Value::as_array) else {
+    parse_image_array(value, "data")
+}
+
+fn parse_image_array(value: &Value, key: &str) -> Result<Vec<ImageSource>, ImageGenerationError> {
+    let Some(data) = value.get(key).and_then(Value::as_array) else {
         return Err(ImageGenerationError::new(
             ImageGenerationErrorKind::Provider,
-            "response is missing the 'data' array",
+            format!("response is missing the '{key}' array"),
         ));
     };
 
@@ -637,6 +685,9 @@ pub async fn generate(
     if request.prompt.trim().is_empty() {
         return Err(ImageGenerationError::config("prompt must not be empty"));
     }
+    if let Some(binding) = &target.provider {
+        return providers::generate(binding, target, &request).await;
+    }
     if target.dialect != ImageDialect::ChatgptCodex && target.model.trim().is_empty() {
         return Err(ImageGenerationError::config("model name must not be empty"));
     }
@@ -657,7 +708,12 @@ pub async fn generate(
         &url,
     );
 
-    let body = build_body(target, &request);
+    let siliconflow = uses_siliconflow_images(target.dialect, &url);
+    let body = if siliconflow {
+        siliconflow_body(target, &request)
+    } else {
+        build_body(target, &request)
+    };
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -753,7 +809,18 @@ pub async fn generate(
         ));
     }
 
-    let sources = parse_images(target.dialect, &value)?;
+    let sources = if siliconflow && value.get("images").is_some() {
+        parse_image_array(&value, "images")?
+    } else {
+        parse_images(target.dialect, &value)?
+    };
+    finish_images(&client, sources).await
+}
+
+async fn finish_images(
+    client: &Client,
+    sources: Vec<ImageSource>,
+) -> Result<ImageGenerationResponse, ImageGenerationError> {
     if sources.is_empty() {
         return Err(ImageGenerationError::empty_result(
             "provider returned no images",
@@ -765,17 +832,11 @@ pub async fn generate(
         match source {
             ImageSource::Inline { bytes, mime } => images.push(GeneratedImage { bytes, mime }),
             ImageSource::Remote(url) => {
-                let (bytes, mime) = download_image(&client, &url).await?;
+                let (bytes, mime) = download_image(client, &url).await?;
                 images.push(GeneratedImage { bytes, mime });
             }
         }
     }
-
-    debug!(
-        "Image generation finished: dialect={:?} images={}",
-        target.dialect,
-        images.len()
-    );
 
     Ok(ImageGenerationResponse { images })
 }
@@ -794,6 +855,9 @@ mod tests {
             custom_headers: None,
             custom_headers_mode: None,
             skip_ssl_verify: false,
+            num_inference_steps: None,
+            guidance_scale: None,
+            provider: None,
             proxy: None,
         }
     }
@@ -849,6 +913,47 @@ mod tests {
         assert_eq!(normalize_size("1024*1024", 'x'), "1024x1024");
         assert_eq!(normalize_size("2048*2048", '*'), "2048*2048");
         assert_eq!(normalize_size("2048x1152", '*'), "2048*1152");
+    }
+
+    #[test]
+    fn siliconflow_uses_native_body_and_reads_native_response() {
+        let mut service = target(ImageDialect::OpenAiImages, "https://api.siliconflow.cn/v1");
+        service.model = "OpenMOSS-Team/MOSS-Image";
+        service.num_inference_steps = Some(20);
+        service.guidance_scale = Some(7.5);
+        let request = ImageGenerationRequest {
+            prompt: "an island".into(),
+            size: Some("1024x1024".into()),
+            n: Some(1),
+            ..Default::default()
+        };
+        assert!(uses_siliconflow_images(
+            service.dialect,
+            &endpoint(&service).unwrap()
+        ));
+        assert_eq!(
+            siliconflow_body(&service, &request),
+            json!({
+                "model": "OpenMOSS-Team/MOSS-Image",
+                "prompt": "an island",
+                "image_size": "1024x1024",
+                "num_inference_steps": 20,
+                "guidance_scale": 7.5
+            })
+        );
+        let result = parse_image_array(
+            &json!({ "images": [{ "url": "https://example.com/image.png" }] }),
+            "images",
+        )
+        .unwrap();
+        assert!(
+            matches!(result.as_slice(), [ImageSource::Remote(url)] if url.ends_with("/image.png"))
+        );
+        service.request_url = Some("https://api.siliconflow.cn.example.com/v1/images/generations");
+        assert!(!uses_siliconflow_images(
+            service.dialect,
+            &endpoint(&service).unwrap()
+        ));
     }
 
     #[test]
@@ -1219,6 +1324,9 @@ mod tests {
             custom_headers: Some(&credential.extra_headers),
             custom_headers_mode: None,
             skip_ssl_verify: false,
+            num_inference_steps: None,
+            guidance_scale: None,
+            provider: None,
             proxy: None,
         };
         println!(

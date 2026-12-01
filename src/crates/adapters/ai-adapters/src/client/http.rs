@@ -56,6 +56,21 @@ pub(crate) fn create_model_http_client(
     }
 }
 
+#[cfg(feature = "image-generation")]
+pub(crate) fn create_image_service_http_client(
+    proxy_config: Option<ProxyConfig>,
+    skip_ssl_verify: bool,
+    request_url: &str,
+) -> Client {
+    create_transport_client(
+        proxy_config,
+        skip_ssl_verify,
+        is_loopback_url(request_url),
+        false,
+        true,
+    )
+}
+
 pub(crate) fn is_loopback_url(address: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(address) else {
         return false;
@@ -83,7 +98,7 @@ fn create_http_client_with_connection_mode(
     skip_ssl_verify: bool,
     direct: bool,
 ) -> Client {
-    create_transport_client(proxy_config, skip_ssl_verify, direct, false)
+    create_transport_client(proxy_config, skip_ssl_verify, direct, false, false)
 }
 
 pub(crate) fn create_websocket_http_client(
@@ -96,6 +111,7 @@ pub(crate) fn create_websocket_http_client(
         skip_ssl_verify,
         is_loopback_url(request_url),
         true,
+        true,
     )
 }
 
@@ -104,6 +120,7 @@ fn create_transport_client(
     skip_ssl_verify: bool,
     direct: bool,
     websocket: bool,
+    prevent_redirects: bool,
 ) -> Client {
     openbitfun_services_core::tls_provider::ensure_ring_crypto_provider();
     let mut builder = Client::builder()
@@ -129,9 +146,12 @@ fn create_transport_client(
 
     let apply_policy = |builder: ClientBuilder| {
         let builder = if websocket {
+            builder.http1_only()
+        } else {
             builder
-                .http1_only()
-                .redirect(reqwest::redirect::Policy::none())
+        };
+        let builder = if prevent_redirects {
+            builder.redirect(reqwest::redirect::Policy::none())
         } else {
             builder
         };

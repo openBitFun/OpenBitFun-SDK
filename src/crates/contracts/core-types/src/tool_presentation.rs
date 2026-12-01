@@ -2,9 +2,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 /// How the model is presented with tools for a session.
 ///
-/// This is intentionally independent from the Agent harness mode. A session
-/// freezes the value when it is created so changing the global default only
-/// affects sessions created afterwards.
+/// This is intentionally independent from the Agent harness mode. An ordinary session binds
+/// its default at first submission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolPresentationMode {
