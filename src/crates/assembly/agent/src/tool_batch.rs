@@ -1,5 +1,5 @@
-//! The local text Read provider uses the same batch executor, permission
-//! mailbox, bounded line reader and result presentation as product hosts.
+//! Execute a batch of model-requested tools through the shared permission mailbox.
+use crate::{Tool, ToolContext};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use openbitfun_agent_runtime::{
     message::{Message, ToolCall, ToolResult},
@@ -10,7 +10,7 @@ use openbitfun_runtime_ports::{
     PermissionReply, PermissionRequest, PermissionRequestSource, PermissionRequestSourceKind,
 };
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 use tokio_util::sync::CancellationToken;
 use tool_runtime::{
     fs::read_file::{
@@ -23,7 +23,7 @@ use tool_runtime::{
     },
 };
 
-pub(crate) fn definition() -> ToolDefinition {
+pub(crate) fn read_definition() -> ToolDefinition {
     ToolDefinition {
         name: "Read".into(),
         description: "Read lines from a text file in the bound workspace.".into(),
@@ -40,7 +40,8 @@ pub(crate) fn definition() -> ToolDefinition {
     }
 }
 
-pub(crate) struct Reads<'a> {
+pub(crate) struct ToolBatch<'a> {
+    pub tools: &'a BTreeMap<String, Tool>,
     pub calls: &'a [ToolCall],
     pub reader: &'a openbitfun_services_core::workspace_reader::WorkspaceReader,
     pub workspace: &'a Path,
@@ -53,7 +54,7 @@ pub(crate) struct Reads<'a> {
     pub cancel: &'a CancellationToken,
 }
 
-impl Reads<'_> {
+impl ToolBatch<'_> {
     pub(crate) async fn execute(&self) -> Result<Vec<Message>> {
         let ids: Vec<_> = self.calls.iter().map(|c| c.tool_id.clone()).collect();
         let mut seen = std::collections::HashSet::new();
@@ -100,6 +101,65 @@ impl Reads<'_> {
         .with_round_id(self.round.to_owned())
     }
 
+    async fn approve(
+        &self,
+        order: usize,
+        call: &ToolCall,
+        action: &str,
+        resources: Vec<String>,
+        display_metadata: serde_json::Map<String, Value>,
+    ) -> Result<()> {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let req = PermissionRequest {
+            request_id: request_id.clone(),
+            round_id: self.round.into(),
+            order: order.try_into()?,
+            tool_call_id: Some(call.tool_id.clone()),
+            project_path: Some(self.workspace.display().to_string()),
+            project_id: self.project.into(),
+            session_id: self.session.into(),
+            agent_id: self.agent_id.into(),
+            action: action.into(),
+            resources,
+            save_resources: Vec::new(),
+            source: PermissionRequestSource {
+                kind: PermissionRequestSourceKind::ToolCall,
+                identity: call.tool_name.clone(),
+            },
+            delegation: None,
+            display_metadata,
+        };
+        let wait = self
+            .permissions
+            .register_batch_for_turn(vec![req], self.turn)
+            .await?
+            .pop()
+            .context("missing approval receiver")?;
+        let outcome = tokio::select! { biased;
+            _ = self.cancel.cancelled() => {
+                self.permissions.cancel_request(&request_id, "turn cancelled").await?;
+                bail!("turn cancelled")
+            }
+            result = wait.wait() => result,
+        };
+        match outcome {
+            PermissionWaitOutcome::Replied(PermissionReply::Once) => (),
+            PermissionWaitOutcome::Replied(PermissionReply::Reject { feedback }) => {
+                bail!(
+                    "{} rejected: {}",
+                    call.tool_name,
+                    feedback.unwrap_or_default()
+                )
+            }
+            PermissionWaitOutcome::Cancelled { reason } => {
+                bail!("{} cancelled: {reason}", call.tool_name)
+            }
+            _ => bail!("unsupported approval for the local tool provider"),
+        }
+        ensure!(!self.cancel.is_cancelled(), "turn cancelled");
+        Ok(())
+    }
+
     async fn read(&self, order: usize, call: &ToolCall) -> Result<Message> {
         ensure!(
             call.is_valid() && call.tool_name == "Read",
@@ -132,48 +192,8 @@ impl Reads<'_> {
         };
         let start = number("offset", 1)?;
         let limit = number("limit", DEFAULT_READ_MAX_LINES)?.min(DEFAULT_READ_MAX_LINES);
-        let request_id = uuid::Uuid::new_v4().to_string();
-        let req = PermissionRequest {
-            request_id: request_id.clone(),
-            round_id: self.round.into(),
-            order: order.try_into()?,
-            tool_call_id: Some(call.tool_id.clone()),
-            project_path: Some(self.workspace.display().to_string()),
-            project_id: self.project.into(),
-            session_id: self.session.into(),
-            agent_id: self.agent_id.into(),
-            action: "read".into(),
-            resources: vec![file.into()],
-            save_resources: Vec::new(),
-            source: PermissionRequestSource {
-                kind: PermissionRequestSourceKind::ToolCall,
-                identity: "Read".into(),
-            },
-            delegation: None,
-            display_metadata: Default::default(),
-        };
-        let wait = self
-            .permissions
-            .register_batch_for_turn(vec![req], self.turn)
-            .await?
-            .pop()
-            .context("missing approval receiver")?;
-        let outcome = tokio::select! { biased;
-            _ = self.cancel.cancelled() => {
-                self.permissions.cancel_request(&request_id, "turn cancelled").await?;
-                bail!("turn cancelled")
-            }
-            result = wait.wait() => result,
-        };
-        match outcome {
-            PermissionWaitOutcome::Replied(PermissionReply::Once) => (),
-            PermissionWaitOutcome::Replied(PermissionReply::Reject { feedback }) => {
-                bail!("Read rejected: {}", feedback.unwrap_or_default())
-            }
-            PermissionWaitOutcome::Cancelled { reason } => bail!("Read cancelled: {reason}"),
-            _ => bail!("unsupported approval for the local Read provider"),
-        }
-        ensure!(!self.cancel.is_cancelled(), "turn cancelled");
+        self.approve(order, call, "read", vec![file.into()], Default::default())
+            .await?;
         let path = Path::new(file);
         let relative = if path.is_absolute() {
             path.strip_prefix(self.workspace)
@@ -202,7 +222,7 @@ impl Reads<'_> {
     }
 }
 
-impl ToolBatchOperations for Reads<'_> {
+impl ToolBatchOperations for ToolBatch<'_> {
     type Error = anyhow::Error;
     type Output = Message;
     async fn pre_tool_hooks(&self, _: &[String]) {}
@@ -235,7 +255,33 @@ impl ToolBatchOperations for Reads<'_> {
     }
     async fn execute_task(&self, id: String) -> Result<Message> {
         let (order, c) = self.find_call(&id)?;
-        self.read(order, c).await
+        if c.tool_name == "Read" {
+            return self.read(order, c).await;
+        }
+        ensure!(c.is_valid(), "invalid tool call");
+        let tool = self
+            .tools
+            .get(&c.tool_name)
+            .with_context(|| format!("unknown tool: {}", c.tool_name))?;
+        let invoke = (tool.prepare)(c.arguments.clone())?;
+        let metadata = serde_json::Map::from_iter([("arguments".into(), c.arguments.clone())]);
+        self.approve(order, c, &c.tool_name, Vec::new(), metadata)
+            .await?;
+        let context = ToolContext {
+            workspace: self.workspace.to_owned(),
+            session_id: self.session.into(),
+            turn_id: self.turn.into(),
+            round_id: self.round.into(),
+            tool_call_id: id.clone(),
+            cancellation: self.cancel.child_token(),
+        };
+        let result = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => bail!("turn cancelled"),
+            result = invoke(context) => result?,
+        };
+        let text = serde_json::to_string(&result)?;
+        Ok(self.result(&id, result, text, false))
     }
     fn failed_result(&self, id: &str, error: anyhow::Error) -> Message {
         self.result(

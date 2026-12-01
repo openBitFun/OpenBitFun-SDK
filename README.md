@@ -4,7 +4,7 @@ This repository contains the OpenBitFun Rust agent runtime, its in-process Rust 
 
 | Entry point | What runs |
 | --- | --- |
-| [Rust](src/crates/assembly/agent/src/lib.rs) | `openbitfun-agent` with the `local` feature runs the model request, permission mailbox, workspace-bound text Read and session persistence in the caller's process. |
+| [Rust](src/crates/assembly/agent/src/lib.rs) | `openbitfun-agent` with the `in-process` feature runs agents in the caller's process. Applications can supply a streaming model, register typed tools, approve calls and reopen saved sessions. |
 | [TypeScript](sdk/typescript/README.md) | `@openbitfun/agent-sdk` uses a managed native SDK Host. Its Rust protocol, generated wire bindings and shared TypeScript transport build in this repository. The executable with the full product tool catalog currently comes from OpenBitFun. |
 
 ## Build and verify
@@ -20,13 +20,13 @@ python -m pip install tomli
 From this repository's root:
 
 ```sh
-cargo check --locked -p openbitfun-agent --features local
-python3 sdk/rust/verify.py "$(mktemp -d)/rehearsal"
+cargo check --locked -p openbitfun-agent --features in-process
+python3 sdk/rust/verify.py "$(mktemp -d)/rehearsal" --registry
 pnpm install --frozen-lockfile
 pnpm --dir sdk/typescript test
 ```
 
-The Rust rehearsal builds a fresh external consumer and tests approval, rejection, cancellation and cross-process restore against a loopback HTTP model. The TypeScript test command regenerates its bindings from `openbitfun-sdk-host` and exercises the client and transport. Both work with this checkout alone.
+The Rust rehearsal installs the SDK by version from a temporary registry and tests custom tool approvals, cancellation, typed turn outcomes and cross-process restore. The TypeScript test command regenerates its bindings from `openbitfun-sdk-host` and exercises the client and transport. Both work with this checkout alone.
 
 To exercise or package TypeScript with a real Host, supply a compatible native executable. With sibling checkouts on macOS or Linux, build the product at the [recorded revision](tools/product-revision) and stage its executable as follows. On Windows the executable is `openbitfun-sdk-host.exe`.
 

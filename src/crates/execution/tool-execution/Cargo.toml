@@ -1,7 +1,9 @@
 [package]
 name = "tool-runtime"
 version.workspace = true
+license-file.workspace = true
 edition.workspace = true
+description = "OpenBitFun tool execution primitives"
 
 [features]
 default = []
@@ -11,10 +13,10 @@ web-readable = ["dep:htmd", "dep:legible", "dep:readability-js"]
 
 [dependencies]
 anydoc = { workspace = true, optional = true }
-openbitfun-agent-tools = { path = "../tool-contracts", features = ["computer-use-contract"] }
-openbitfun-core-types = { path = "../../contracts/core-types" }
-openbitfun-events = { path = "../../contracts/events" }
-openbitfun-runtime-ports = { path = "../../contracts/runtime-ports", features = ["workspace-ports"] }
+openbitfun-agent-tools = { version = "2.0.0", path = "../tool-contracts", features = ["computer-use-contract"] }
+openbitfun-core-types = { version = "2.0.0", path = "../../contracts/core-types" }
+openbitfun-events = { version = "2.0.0", path = "../../contracts/events" }
+openbitfun-runtime-ports = { version = "2.0.0", path = "../../contracts/runtime-ports", features = ["workspace-ports"] }
 dashmap = { workspace = true }
 futures = { workspace = true }
 globset = { workspace = true }

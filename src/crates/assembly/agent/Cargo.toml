@@ -1,26 +1,31 @@
 [package]
 name = "openbitfun-agent"
 version.workspace = true
+license-file.workspace = true
 edition.workspace = true
 description = "In-process OpenBitFun agent assembly for native Rust applications"
 
 [dependencies]
-openbitfun-agent-runtime = { path = "../../execution/agent-runtime", features = ["agent-runtime"] }
-openbitfun-services-core = { path = "../../services/services-core", features = ["local-storage"] }
+openbitfun-agent-runtime = { version = "2.0.0", path = "../../execution/agent-runtime", features = ["agent-runtime"] }
+openbitfun-services-core = { version = "2.0.0", path = "../../services/services-core", features = ["local-storage"] }
 serde_json.workspace = true
 
+futures = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+schemars = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
-openbitfun-ai-adapters = { path = "../../adapters/ai-adapters", optional = true }
-openbitfun-agent-stream = { path = "../../execution/agent-stream", optional = true }
-openbitfun-runtime-ports = { path = "../../contracts/runtime-ports", features = ["permission"], optional = true }
-openbitfun-core-types = { path = "../../contracts/core-types", optional = true }
-tool-runtime = { path = "../../execution/tool-execution", optional = true }
+openbitfun-ai-adapters = { version = "2.0.0", path = "../../adapters/ai-adapters", optional = true }
+openbitfun-agent-stream = { version = "2.0.0", path = "../../execution/agent-stream", optional = true }
+openbitfun-runtime-ports = { version = "2.0.0", path = "../../contracts/runtime-ports", features = ["permission"], optional = true }
+openbitfun-core-types = { version = "2.0.0", path = "../../contracts/core-types", optional = true }
+tool-runtime = { version = "2.0.0", path = "../../execution/tool-execution", optional = true }
 tokio = { workspace = true, features = ["fs", "macros", "sync"], optional = true }
 tokio-util = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
 [features]
-local = ["dep:anyhow", "dep:openbitfun-ai-adapters", "dep:openbitfun-agent-stream",
+in-process = ["dep:futures", "dep:async-trait", "dep:serde", "dep:schemars", "dep:anyhow", "dep:openbitfun-ai-adapters", "dep:openbitfun-agent-stream",
     "dep:openbitfun-core-types", "dep:openbitfun-runtime-ports", "dep:tool-runtime",
     "dep:tokio", "dep:tokio-util", "dep:uuid", "permissions", "openbitfun-services-core/tls-provider",
     "openbitfun-services-core/workspace-identity", "openbitfun-services-core/workspace-reader"]

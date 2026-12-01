@@ -1,7 +1,8 @@
 use crate::{
     permissions,
-    read::{self, Reads},
     storage::Records,
+    tool_batch::{read_definition, ToolBatch},
+    ModelProvider, Tool, TurnTokenUsage,
 };
 use anyhow::{anyhow, bail, ensure, Result};
 use openbitfun_agent_runtime::{
@@ -32,6 +33,7 @@ use openbitfun_services_core::{
     },
 };
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -47,15 +49,17 @@ fn now() -> u64 {
         .as_millis() as u64
 }
 
-/// Local text-model and file provider configuration. State and credentials are
-/// scoped to this application instance. File and session operations run here.
+/// An agent embedded in the calling process. Sessions share this instance's
+/// model provider, registered tools, permission mailbox, and workspace.
 #[derive(Clone)]
-pub struct LocalAgent(Arc<LocalProviders>);
-struct LocalProviders {
+pub struct Agent(Arc<AgentInner>);
+struct AgentInner {
     workspace: PathBuf,
     sessions: PathBuf,
     project: String,
-    client: AIClient,
+    model: Box<dyn ModelProvider>,
+    instructions: Option<String>,
+    tools: BTreeMap<String, Tool>,
     stream: StreamProcessor,
     events: Arc<EventQueue>,
     reader: openbitfun_services_core::workspace_reader::WorkspaceReader,
@@ -64,24 +68,59 @@ struct LocalProviders {
     residents: Arc<SessionResidency<SessionWriteLock>>,
 }
 
-impl LocalAgent {
-    pub fn open(workspace: &Path, data_root: &Path, model: AIConfig) -> Result<Self> {
+pub struct AgentBuilder {
+    model: Box<dyn ModelProvider>,
+    tools: BTreeMap<String, Tool>,
+    instructions: Option<String>,
+}
+
+impl AgentBuilder {
+    pub fn new(model: AIConfig) -> Self {
+        openbitfun_services_core::tls_provider::ensure_ring_crypto_provider();
+        Self::from_provider(AIClient::new(model))
+    }
+
+    pub fn from_provider(model: impl ModelProvider + 'static) -> Self {
+        Self {
+            model: Box::new(model),
+            tools: BTreeMap::new(),
+            instructions: None,
+        }
+    }
+
+    pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = Some(instructions.into());
+        self
+    }
+
+    pub fn tool(mut self, tool: Tool) -> Result<Self> {
+        let name = tool.definition.name.clone();
+        ensure!(
+            name != "Read" && !self.tools.contains_key(&name),
+            "tool already registered: {name}"
+        );
+        self.tools.insert(name, tool);
+        Ok(self)
+    }
+
+    pub fn open(self, workspace: &Path, data_root: &Path) -> Result<Agent> {
         ensure!(data_root.is_absolute(), "data root must be absolute");
         let (workspace, normalized) =
             canonicalize_local_workspace_root(workspace).map_err(anyhow::Error::msg)?;
         ensure!(workspace.is_dir(), "workspace must be a directory");
-        openbitfun_services_core::tls_provider::ensure_ring_crypto_provider();
         let project = local_workspace_stable_storage_id(&normalized);
         let reader = openbitfun_services_core::workspace_reader::WorkspaceReader::open(&workspace)?;
         let events = Arc::new(EventQueue::new(Default::default()));
-        Ok(Self(Arc::new(LocalProviders {
+        Ok(Agent(Arc::new(AgentInner {
             sessions: data_root
                 .join("projects")
                 .join(local_workspace_runtime_key(&normalized))
                 .join("sessions"),
             project,
             workspace,
-            client: AIClient::new(model),
+            model: self.model,
+            tools: self.tools,
+            instructions: self.instructions,
             stream: StreamProcessor::new(events.clone()),
             events,
             reader,
@@ -89,6 +128,12 @@ impl LocalAgent {
             execution: Default::default(),
             residents: Arc::new(SessionResidency::new(tokio::sync::Semaphore::MAX_PERMITS)),
         })))
+    }
+}
+
+impl Agent {
+    pub fn open(workspace: &Path, data_root: &Path, model: AIConfig) -> Result<Self> {
+        AgentBuilder::new(model).open(workspace, data_root)
     }
 
     pub fn subscribe_permissions(&self) -> PermissionRequestEventReceiver {
@@ -101,7 +146,7 @@ impl LocalAgent {
                 reply,
                 PermissionReply::Once | PermissionReply::Reject { .. }
             ),
-            "local Read supports one-time approval or rejection"
+            "local tools support one-time approval or rejection"
         );
         self.0
             .permissions
@@ -110,20 +155,20 @@ impl LocalAgent {
         Ok(())
     }
 
-    pub async fn create_session(&self, name: &str) -> Result<LocalSession> {
+    pub async fn create_session(&self, name: &str) -> Result<Session> {
         let id = Uuid::new_v4().to_string();
         let metadata = SessionMetadata::new(
             id.clone(),
             name.to_owned(),
             "agent".into(),
-            self.0.client.config.model.clone(),
+            self.0.model.model_id().to_owned(),
         );
         self.session(&id, Some(metadata)).await
     }
-    pub async fn restore_session(&self, id: &str) -> Result<LocalSession> {
+    pub async fn restore_session(&self, id: &str) -> Result<Session> {
         self.session(id, None).await
     }
-    async fn session(&self, id: &str, new: Option<SessionMetadata>) -> Result<LocalSession> {
+    async fn session(&self, id: &str, new: Option<SessionMetadata>) -> Result<Session> {
         let records = Records::open(
             self.0.residents.clone(),
             &self.0.sessions,
@@ -133,7 +178,7 @@ impl LocalAgent {
             new,
         )
         .await?;
-        Ok(LocalSession {
+        Ok(Session {
             id: id.into(),
             agent: self.clone(),
             records: Arc::new(Mutex::new(records)),
@@ -141,12 +186,32 @@ impl LocalAgent {
     }
 }
 
-pub struct LocalSession {
+/// Durable settlement of one local turn. Usage sums the rounds reporting usage.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct TurnResult {
+    pub session_id: String,
+    pub turn_id: String,
+    pub usage: Option<TurnTokenUsage>,
+    pub outcome: TurnOutcome,
+}
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum TurnOutcome {
+    Completed(String),
+    Cancelled,
+    Failed(anyhow::Error),
+    /// The host could not establish the durable outcome. Reconcile before retrying.
+    OutcomeUnknown(anyhow::Error),
+}
+
+pub struct Session {
     id: String,
-    agent: LocalAgent,
+    agent: Agent,
     records: Arc<Mutex<Records>>,
 }
-impl LocalSession {
+impl Session {
     pub fn subscribe_events(&self) -> SessionEventReceiver {
         self.agent.0.events.subscribe_session(&self.id)
     }
@@ -162,15 +227,32 @@ impl LocalSession {
         prompt: impl Into<String>,
         cancel: CancellationToken,
     ) -> Result<String> {
+        match self.run_turn(prompt, cancel).await.outcome {
+            TurnOutcome::Completed(text) => Ok(text),
+            TurnOutcome::Cancelled => bail!("turn cancelled"),
+            TurnOutcome::Failed(error) | TurnOutcome::OutcomeUnknown(error) => Err(error),
+        }
+    }
+
+    /// Runs the turn through durable settlement and reports its identity and outcome.
+    pub async fn run_turn(
+        &self,
+        prompt: impl Into<String>,
+        cancel: CancellationToken,
+    ) -> TurnResult {
         let providers = self.agent.0.clone();
         let records = self.records.clone();
         let id = self.id.clone();
         let prompt = prompt.into();
         let token = cancel.child_token();
         let _on_drop = token.clone().drop_guard();
-        tokio::spawn(async move {
+        let turn_id = Uuid::new_v4().to_string();
+        let worker_id = turn_id.clone();
+        let task = tokio::spawn(async move {
+            let turn_id = worker_id;
+            let mut usage = None;
             let _admission = tokio::select! {biased;
-                _=token.cancelled()=>bail!("turn cancelled"),
+                _=token.cancelled()=>return Ok((TurnOutcome::Cancelled, usage)),
                 lock=providers.execution.lock_session(&id)=>lock,
             };
             let mut records = records.lock().await;
@@ -178,7 +260,6 @@ impl LocalSession {
                 !records.write_failed,
                 "session checkpoint failed; reopen the session before continuing"
             );
-            let turn_id = Uuid::new_v4().to_string();
             let ts = now();
             let user_message = Message::user(prompt.clone())
                 .with_turn_id(turn_id.clone())
@@ -218,40 +299,59 @@ impl LocalSession {
                 ),
             );
             records.messages.push(user_message);
-            let result = providers.execute_turn(&mut records, &turn, &token).await;
-            match &result {
-                Ok(_) => turn.mark_completed(),
+            let result = providers
+                .execute_turn(&mut records, &turn, &token, &mut usage)
+                .await;
+            let mut outcome = match result {
+                Ok(text) => {
+                    turn.mark_completed();
+                    TurnOutcome::Completed(text)
+                }
                 Err(error) => {
                     records.close_incomplete_tools();
-                    turn.status = if token.is_cancelled() {
-                        TurnStatus::Cancelled
-                    } else {
-                        TurnStatus::Error
-                    };
                     turn.end_time = Some(now());
                     turn.error = Some(error.to_string());
+                    if records.write_failed {
+                        TurnOutcome::OutcomeUnknown(error)
+                    } else if token.is_cancelled() {
+                        turn.status = TurnStatus::Cancelled;
+                        TurnOutcome::Cancelled
+                    } else {
+                        turn.status = TurnStatus::Error;
+                        TurnOutcome::Failed(error)
+                    }
+                }
+            };
+            if !records.write_failed {
+                if let Err(error) = records.checkpoint(&turn).await {
+                    outcome = TurnOutcome::OutcomeUnknown(error);
                 }
             }
-            let saved = if records.write_failed {
-                Ok(())
-            } else {
-                records.checkpoint(&turn).await
-            };
             providers.execution.take_outcome(&id, &turn_id);
             admission.disarm();
-            saved?;
-            result
-        })
-        .await?
+            Ok((outcome, usage))
+        });
+        let (outcome, usage) = match task.await {
+            Ok(Ok(settled)) => settled,
+            Ok(Err(error)) => (TurnOutcome::Failed(error), None),
+            Err(error) => (TurnOutcome::OutcomeUnknown(error.into()), None),
+        };
+        TurnResult {
+            session_id: self.id.clone(),
+            turn_id,
+            usage,
+            outcome,
+        }
     }
 }
 
-impl LocalProviders {
+impl AgentInner {
     async fn execute_turn(
         &self,
         records: &mut Records,
         turn: &DialogTurnData,
         token: &CancellationToken,
+        usage: &mut Option<TurnTokenUsage>,
     ) -> Result<String> {
         records.checkpoint(turn).await?;
         let mut lifecycle = TurnExecution::new(0, 0);
@@ -265,7 +365,7 @@ impl LocalProviders {
             },
             |_round_index| {
                 let (boundary, text) = self
-                    .execute_round(records, turn, token, &mut lifecycle)
+                    .execute_round(records, turn, token, &mut lifecycle, usage)
                     .await?;
                 final_text = text;
                 boundary
@@ -292,41 +392,66 @@ impl LocalProviders {
         turn: &DialogTurnData,
         token: &CancellationToken,
         lifecycle: &mut TurnExecution,
+        usage: &mut Option<TurnTokenUsage>,
     ) -> Result<(TurnBoundary, String)> {
         let mut round = ModelRoundLifecycle::new();
         let mut attempts = ModelAttempts::new(1);
         let (attempt, _) = attempts.start(&mut round);
-        let input = records
-            .messages
+        let input = self
+            .instructions
             .iter()
-            .map(openbitfun_core_types::Message::from)
+            .cloned()
+            .map(openbitfun_core_types::Message::system)
+            .chain(
+                records
+                    .messages
+                    .iter()
+                    .map(openbitfun_core_types::Message::from),
+            )
             .collect();
-        let stream = run_model_attempt(
-            token,
-            self.client
-                .send_message_stream_once(input, Some(vec![read::definition()]), None),
-            |response| {
-                self.stream.process_stream(
-                    response.stream,
-                    StreamProcessor::derive_watchdog_timeout(self.client.stream_idle_timeout()),
-                    response.raw_sse_rx,
-                    turn.session_id.clone(),
-                    turn.turn_id.clone(),
-                    round.round_id.clone(),
-                    format!("{}-{}", round.round_id, attempt),
-                    attempt,
-                    token,
-                )
-            },
-        )
+        let definitions = std::iter::once(read_definition())
+            .chain(self.tools.values().map(|t| t.definition.clone()))
+            .collect();
+        let stream = run_model_attempt(token, self.model.stream(input, definitions), |response| {
+            let response = response.0;
+            self.stream.process_stream(
+                response.stream,
+                StreamProcessor::derive_watchdog_timeout(self.model.stream_idle_timeout()),
+                response.raw_sse_rx,
+                turn.session_id.clone(),
+                turn.turn_id.clone(),
+                round.round_id.clone(),
+                format!("{}-{}", round.round_id, attempt),
+                attempt,
+                token,
+            )
+        })
         .await;
+        let mut record_usage = |reported: Option<&openbitfun_ai_adapters::UnifiedTokenUsage>| {
+            if let Some(report) = reported {
+                let round_usage = TurnTokenUsage {
+                    input_tokens: report.prompt_token_count as usize,
+                    output_tokens: Some(report.candidates_token_count as usize),
+                    total_tokens: report.total_token_count as usize,
+                    cached_tokens: report.cached_content_token_count.map(|n| n as usize),
+                };
+                match usage {
+                    Some(total) => total.merge_round(round_usage),
+                    None => *usage = Some(round_usage),
+                }
+            }
+        };
         let output = match stream {
-            ModelAttempt::Stream(output) => output.map_err(|e| anyhow!(e.error))?,
+            ModelAttempt::Stream(output) => output.map_err(|e| {
+                record_usage(e.usage.as_ref());
+                anyhow!(e.error)
+            })?,
             ModelAttempt::OpenFailed(e) => return Err(e),
             ModelAttempt::Cancelled | ModelAttempt::CancelledAfterOpen(_) => {
                 bail!("turn cancelled")
             }
         };
+        record_usage(output.usage.as_ref());
         let text = !output.full_text.trim().is_empty();
         let thinking = !output.full_thinking.is_empty();
         let disposition = attempts.resolve_stream(
@@ -362,8 +487,9 @@ impl LocalProviders {
         .with_round_id(round.round_id.clone());
         assistant.metadata.reasoning_content_kind = output.reasoning_content_kind;
         assistant.metadata.thinking_signature = output.thinking_signature;
-        let reads = Reads {
+        let batch = ToolBatch {
             calls: &calls,
+            tools: &self.tools,
             reader: &self.reader,
             workspace: &self.workspace,
             project: &self.project,
@@ -383,7 +509,7 @@ impl LocalProviders {
                 records.checkpoint(turn).await?;
                 Ok(true)
             },
-            reads.execute(),
+            batch.execute(),
         )
         .await?;
         if !phase.assistant_committed {

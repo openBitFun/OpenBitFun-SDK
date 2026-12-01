@@ -1,23 +1,35 @@
-//! Shared production record projections and in-process agent assembly.
+//! In-process OpenBitFun agent for Rust applications.
+//!
+//! Enable `in-process` for the application entry points: `Agent`,
+//! `AgentBuilder`, `Session`, and typed turn outcomes.
+//! The records and permission helpers are shared with product assembly.
 pub mod records;
 
-#[cfg(feature = "local")]
-mod local;
-#[cfg(feature = "local")]
-mod read;
-#[cfg(feature = "local")]
+#[cfg(feature = "in-process")]
+mod agent;
+#[cfg(feature = "in-process")]
+mod embedding;
+#[cfg(feature = "in-process")]
 mod storage;
-#[cfg(feature = "local")]
-pub use local::{LocalAgent, LocalSession};
-#[cfg(feature = "local")]
-pub use openbitfun_ai_adapters::AIConfig;
-#[cfg(feature = "local")]
+#[cfg(feature = "in-process")]
+mod tool_batch;
+#[cfg(feature = "in-process")]
+pub use agent::{Agent, AgentBuilder, Session, TurnOutcome, TurnResult};
+#[cfg(feature = "in-process")]
+pub use embedding::{ModelProvider, ModelStream, Tool, ToolContext};
+#[cfg(feature = "in-process")]
+pub use openbitfun_agent_runtime::dialog_turn::TurnTokenUsage;
+#[cfg(feature = "in-process")]
+pub use openbitfun_ai_adapters::{
+    AIConfig, Message as ModelMessage, ToolDefinition, UnifiedResponse,
+};
+#[cfg(feature = "in-process")]
 pub use openbitfun_runtime_ports::{PermissionReply, PermissionRequestEvent};
-#[cfg(feature = "local")]
+#[cfg(feature = "in-process")]
 pub use tokio_util::sync::CancellationToken;
 
 #[cfg(feature = "permissions")]
 pub mod permissions;
 
-#[cfg(feature = "local")]
+#[cfg(feature = "in-process")]
 pub use openbitfun_services_core::session::SessionWriteLockError;

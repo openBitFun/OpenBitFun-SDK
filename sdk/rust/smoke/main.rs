@@ -1,9 +1,48 @@
 use anyhow::{ensure, Context, Result};
 use openbitfun_agent::{
-    AIConfig, CancellationToken, LocalAgent, PermissionReply, PermissionRequestEvent,
+    AIConfig, Agent, AgentBuilder, CancellationToken, ModelMessage, ModelProvider, ModelStream,
+    PermissionReply, PermissionRequestEvent, Tool, ToolDefinition, TurnOutcome, UnifiedResponse,
 };
-use std::{io::Read, path::Path};
+use std::{
+    io::{Read, Write},
+    path::Path,
+};
 use tokio::time::{timeout, Duration};
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TicketArgs {
+    ticket: String,
+}
+
+struct FixtureModel;
+
+#[async_trait::async_trait]
+impl ModelProvider for FixtureModel {
+    fn model_id(&self) -> &str {
+        "injected-fixture"
+    }
+    async fn stream(
+        &self,
+        messages: Vec<ModelMessage>,
+        tools: Vec<ToolDefinition>,
+    ) -> Result<ModelStream> {
+        ensure!(tools.iter().any(|tool| tool.name == "Read"));
+        if messages
+            .iter()
+            .any(|m| m.content.as_deref() == Some("fail"))
+        {
+            anyhow::bail!("fixture model unavailable");
+        }
+        Ok(ModelStream::new(futures::stream::iter([Ok(
+            UnifiedResponse {
+                text: Some("injected reply".into()),
+                finish_reason: Some("stop".into()),
+                ..Default::default()
+            },
+        )])))
+    }
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -40,11 +79,59 @@ async fn main() -> Result<()> {
             .with_context(|| format!("missing {key}"))
     };
     let model: AIConfig = serde_json::from_value(request["model"].clone())?;
-    let agent = LocalAgent::open(
-        Path::new(field("workspace")?),
-        Path::new(field("data")?),
-        model,
-    )?;
+    let workspace = Path::new(field("workspace")?);
+    let data = Path::new(field("data")?);
+    let mode = field("mode")?;
+    if mode == "injected" {
+        let agent = AgentBuilder::from_provider(FixtureModel).open(workspace, data)?;
+        let session = agent.create_session("model fixture").await?;
+        ensure!(session.run("hello", CancellationToken::new()).await? == "injected reply");
+        let failed = session.run_turn("fail", CancellationToken::new()).await;
+        ensure!(
+            matches!(failed.outcome, TurnOutcome::Failed(ref error) if error.to_string() == "fixture model unavailable")
+        );
+        ensure!(failed.usage.is_none() && failed.session_id == session.id());
+
+        // Block a fresh session's first checkpoint using a file in the fixture data root.
+        // Failure to persist must invalidate the writer and report an uncertain outcome.
+        let project = std::fs::read_dir(data.join("projects"))?
+            .next()
+            .context("missing project")??;
+        let session = agent.create_session("checkpoint fixture").await?;
+        let turns = project
+            .path()
+            .join("sessions")
+            .join(session.id())
+            .join("turns");
+        std::fs::write(turns, "fixture obstruction")?;
+        let uncertain = session.run_turn("hello", CancellationToken::new()).await;
+        ensure!(matches!(uncertain.outcome, TurnOutcome::OutcomeUnknown(_)));
+        ensure!(session
+            .run("hello", CancellationToken::new())
+            .await
+            .is_err());
+        return Ok(());
+    }
+    let agent = if mode.starts_with("custom-") {
+        let tool = Tool::new(
+            "record_ticket",
+            "Record a ticket",
+            |args: TicketArgs, ctx| async move {
+                let mut log = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(ctx.workspace.join("ticket-log"))?;
+                writeln!(log, "{} {}", ctx.tool_call_id, args.ticket)?;
+                Ok(format!("recorded {}", args.ticket))
+            },
+        )?;
+        AgentBuilder::new(model)
+            .instructions("Handle a support ticket.")
+            .tool(tool)?
+            .open(workspace, data)?
+    } else {
+        Agent::open(workspace, data, model)?
+    };
     if field("mode")? == "conflict" {
         let result = agent.restore_session(field("restore")?).await;
         ensure!(
@@ -64,28 +151,32 @@ async fn main() -> Result<()> {
         Some(id) => agent.restore_session(id).await?,
         None => agent.create_session("export smoke").await?,
     };
-    let mode = field("mode")?;
     let cancel = CancellationToken::new();
     let mut permissions = agent.subscribe_permissions();
     let mut events = session.subscribe_events();
-    let run = session.run(mode, cancel.clone());
+    let run = session.run_turn(mode, cancel.clone());
     tokio::pin!(run);
+    let request_ticket = &request["ticket"];
     let mut asked = 0;
     let answer = timeout(Duration::from_secs(25), async {
         loop {
             tokio::select! {
-                result = &mut run => break result,
+                result = &mut run => break Ok::<_, anyhow::Error>(result),
                 event = permissions.recv() => {
                     if let PermissionRequestEvent::Asked { request } = event? {
                         ensure!(
                             request.session_id == session.id() && request.tool_call_id.as_deref() == Some(expected_call),
                             "incorrect approval correlation"
                         );
+                        if mode.starts_with("custom-") {
+                            ensure!(request.source.identity == "record_ticket");
+                            ensure!(&request.display_metadata["arguments"]["ticket"] == request_ticket);
+                        }
                         asked += 1;
-                        if mode == "cancel" {
+                        if mode.ends_with("cancel") {
                             cancel.cancel();
                         } else {
-                            let reply = if mode == "reject" {
+                            let reply = if mode.ends_with("reject") {
                                 PermissionReply::Reject { feedback: None }
                             } else {
                                 PermissionReply::Once
@@ -96,12 +187,12 @@ async fn main() -> Result<()> {
                 }
             }
         }
-    }).await?;
-    let text = if mode == "cancel" {
-        ensure!(answer.unwrap_err().to_string().contains("cancelled"));
-        String::new()
-    } else {
-        answer?
+    }).await??;
+    ensure!(answer.session_id == session.id() && !answer.turn_id.is_empty());
+    let text = match answer.outcome {
+        TurnOutcome::Completed(text) => text,
+        TurnOutcome::Cancelled if mode.ends_with("cancel") => String::new(),
+        other => anyhow::bail!("unexpected turn outcome: {other:?}"),
     };
     timeout(Duration::from_secs(2), events.recv()).await??;
     if let Some(answer) = request["expected_answer"].as_str() {
@@ -109,7 +200,7 @@ async fn main() -> Result<()> {
     }
     println!(
         "{}",
-        serde_json::json!({"session":session.id(),"answer":text,"asked":asked})
+        serde_json::json!({"session":session.id(),"answer":text,"asked":asked,"usage":answer.usage,"turn":answer.turn_id})
     );
     Ok(())
 }

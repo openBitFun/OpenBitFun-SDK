@@ -1,6 +1,7 @@
 [package]
 name = "openbitfun-agent-stream"
 version.workspace = true
+license-file.workspace = true
 authors.workspace = true
 edition.workspace = true
 description = "Lightweight agent stream processing for OpenBitFun"
@@ -12,8 +13,8 @@ crate-type = ["rlib"]
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-openbitfun-events = { path = "../../contracts/events" }
-openbitfun-core-types = { path = "../../contracts/core-types" }
+openbitfun-events = { version = "2.0.0", path = "../../contracts/events" }
+openbitfun-core-types = { version = "2.0.0", path = "../../contracts/core-types" }
 futures = { workspace = true }
 jsonrepair-rs = { workspace = true }
 log = { workspace = true }
@@ -24,7 +25,7 @@ tokio-util = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-openbitfun-agent-tools = { path = "../tool-contracts" }
+openbitfun-agent-tools = { version = "2.0.0", path = "../tool-contracts" }
 tokio-stream = { workspace = true }
 
 [lints]

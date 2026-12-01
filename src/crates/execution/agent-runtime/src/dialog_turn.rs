@@ -37,7 +37,8 @@ pub struct TurnTokenUsage {
 }
 
 impl TurnTokenUsage {
-    fn merge_round(&mut self, round: Self) {
+    /// Add usage reported by another model round of this turn.
+    pub fn merge_round(&mut self, round: Self) {
         self.input_tokens = self.input_tokens.saturating_add(round.input_tokens);
         self.output_tokens = self
             .output_tokens
