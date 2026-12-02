@@ -74,6 +74,7 @@ pub struct RemoteExecutionHints {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RuntimeContextNeeds {
     pub workspace_tools: bool,
+    pub whiteboard: bool,
     pub exec_command: bool,
     pub exec_control: bool,
     pub computer_use: bool,
@@ -107,6 +108,11 @@ impl RuntimeContextNeeds {
                         needs.exec_control = true;
                     }
                 }
+                "get_scene_content"
+                | "search_scene_content"
+                | "edit_scene_content"
+                | "create_diagram"
+                | "create_mermaid_diagram" => needs.whiteboard = true,
                 "ComputerUse" => {
                     needs.computer_use = true;
                 }
@@ -123,7 +129,8 @@ impl RuntimeContextNeeds {
     }
 
     pub fn is_empty(self) -> bool {
-        !self.workspace_tools
+        !self.whiteboard
+            && !self.workspace_tools
             && !self.exec_command
             && !self.exec_control
             && !self.computer_use

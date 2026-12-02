@@ -1,5 +1,5 @@
 //! Execute a batch of model-requested tools through the shared permission mailbox.
-use crate::{Tool, ToolContext};
+use crate::{recovery::BatchJournal, Tool, ToolContext};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use openbitfun_agent_runtime::{
     message::{Message, ToolCall, ToolResult},
@@ -41,6 +41,7 @@ pub(crate) fn read_definition() -> ToolDefinition {
 }
 
 pub(crate) struct ToolBatch<'a> {
+    pub journal: &'a BatchJournal,
     pub tools: &'a BTreeMap<String, Tool>,
     pub calls: &'a [ToolCall],
     pub reader: &'a openbitfun_services_core::workspace_reader::WorkspaceReader,
@@ -62,16 +63,57 @@ impl ToolBatch<'_> {
             ids.iter().all(|id| !id.is_empty() && seen.insert(id)),
             "duplicate or missing tool call ID"
         );
-        execute_segments(
-            self,
-            &ids,
-            vec![ids.clone()],
-            false,
-            0,
-            SubagentBatchExecutionPolicy::Serial,
-            || self.cancel.is_cancelled(),
-        )
-        .await
+        let mut results = self.journal.begin().await?;
+        let ids = &ids[results.len()..];
+        results.extend(
+            execute_segments(
+                self,
+                ids,
+                vec![ids.to_vec()],
+                false,
+                0,
+                SubagentBatchExecutionPolicy::Serial,
+                || self.cancel.is_cancelled(),
+            )
+            .await?,
+        );
+        ensure!(
+            !self.journal.unsettled().await,
+            "tool dispatch outcome is unknown; reopen the session for recovery"
+        );
+        Ok(results)
+    }
+
+    async fn invoke(&self, id: String) -> Result<Message> {
+        let (order, c) = self.find_call(&id)?;
+        if c.tool_name == "Read" {
+            return self.read(order, c).await;
+        }
+        ensure!(c.is_valid(), "invalid tool call");
+        let tool = self
+            .tools
+            .get(&c.tool_name)
+            .with_context(|| format!("unknown tool: {}", c.tool_name))?;
+        let invoke = (tool.prepare)(c.arguments.clone())?;
+        let metadata = serde_json::Map::from_iter([("arguments".into(), c.arguments.clone())]);
+        self.approve(order, c, &c.tool_name, Vec::new(), metadata)
+            .await?;
+        let context = ToolContext {
+            workspace: self.workspace.to_owned(),
+            session_id: self.session.into(),
+            turn_id: self.turn.into(),
+            round_id: self.round.into(),
+            tool_call_id: id.clone(),
+            cancellation: self.cancel.child_token(),
+        };
+        self.journal.dispatch(&id).await?;
+        let result = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => bail!("turn cancelled"),
+            result = invoke(context) => result?,
+        };
+        let text = serde_json::to_string(&result)?;
+        Ok(self.result(&id, result, text, false))
     }
 
     fn find_call(&self, id: &str) -> Result<(usize, &ToolCall)> {
@@ -194,6 +236,7 @@ impl ToolBatch<'_> {
         let limit = number("limit", DEFAULT_READ_MAX_LINES)?.min(DEFAULT_READ_MAX_LINES);
         self.approve(order, call, "read", vec![file.into()], Default::default())
             .await?;
+        self.journal.dispatch(&call.tool_id).await?;
         let path = Path::new(file);
         let relative = if path.is_absolute() {
             path.strip_prefix(self.workspace)
@@ -247,41 +290,21 @@ impl ToolBatchOperations for ToolBatch<'_> {
             .collect()
     }
     fn start_unit(&self, _: &[String], _: bool) -> ToolAdmission {
-        if self.cancel.is_cancelled() {
+        if self.cancel.is_cancelled() || self.journal.failed() {
             ToolAdmission::Interrupted
         } else {
             ToolAdmission::Run(None)
         }
     }
     async fn execute_task(&self, id: String) -> Result<Message> {
-        let (order, c) = self.find_call(&id)?;
-        if c.tool_name == "Read" {
-            return self.read(order, c).await;
+        let result = self.invoke(id.clone()).await;
+        // Cancellation can drop a callback after it made an external change.
+        if self.journal.failed() || (self.cancel.is_cancelled() && self.journal.unsettled().await) {
+            bail!("tool outcome requires reconciliation");
         }
-        ensure!(c.is_valid(), "invalid tool call");
-        let tool = self
-            .tools
-            .get(&c.tool_name)
-            .with_context(|| format!("unknown tool: {}", c.tool_name))?;
-        let invoke = (tool.prepare)(c.arguments.clone())?;
-        let metadata = serde_json::Map::from_iter([("arguments".into(), c.arguments.clone())]);
-        self.approve(order, c, &c.tool_name, Vec::new(), metadata)
-            .await?;
-        let context = ToolContext {
-            workspace: self.workspace.to_owned(),
-            session_id: self.session.into(),
-            turn_id: self.turn.into(),
-            round_id: self.round.into(),
-            tool_call_id: id.clone(),
-            cancellation: self.cancel.child_token(),
-        };
-        let result = tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => bail!("turn cancelled"),
-            result = invoke(context) => result?,
-        };
-        let text = serde_json::to_string(&result)?;
-        Ok(self.result(&id, result, text, false))
+        let message = result.unwrap_or_else(|e| self.failed_result(&id, e));
+        self.journal.finish(&message).await?;
+        Ok(message)
     }
     fn failed_result(&self, id: &str, error: anyhow::Error) -> Message {
         self.result(

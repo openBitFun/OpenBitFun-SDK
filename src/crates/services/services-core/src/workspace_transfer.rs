@@ -53,6 +53,115 @@ pub struct UploadTransfers {
     entries: Arc<Mutex<HashMap<String, Arc<Mutex<Upload>>>>>,
 }
 
+pub fn paste_stage(fs: &dyn WorkspaceFileSystem, parent: &str, id: &str) -> Result<String, String> {
+    if !valid_hash(id) {
+        return Err("Invalid clipboard transfer ID".into());
+    }
+    Ok(fs.join_path(parent, &[&format!(".openbitfun-paste-{id}")]))
+}
+
+fn validate_paste_name(name: &str, remote: bool) -> Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+        bail!("Invalid clipboard entry name: {name:?}");
+    }
+    if !remote && cfg!(windows) {
+        let base = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        if name.contains([':', '*', '?', '"', '<', '>', '|'])
+            || name.chars().any(char::is_control)
+            || name.ends_with(['.', ' '])
+            || matches!(
+                base.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            )
+            || base
+                .strip_prefix("COM")
+                .or_else(|| base.strip_prefix("LPT"))
+                .is_some_and(|n| {
+                    matches!(
+                        n,
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    )
+                })
+        {
+            bail!("Clipboard entry name is unsupported on Windows: {name:?}");
+        }
+    }
+    Ok(())
+}
+
+pub async fn paste_entry(
+    fs: &dyn WorkspaceFileSystem,
+    parent: &str,
+    name: &str,
+    remote: bool,
+    directory: bool,
+) -> Result<String> {
+    validate_paste_name(name, remote)?;
+    let path = fs.join_path(parent, &[name]);
+    if directory {
+        fs.create_dir_new(&path).await?;
+    } else if fs.path_kind_no_follow(&path).await?.is_some() {
+        bail!("Clipboard destination already exists: {path}");
+    }
+    Ok(path)
+}
+
+/// Publish a completed tree or file in one no-replace move. Only the private
+/// stage is modified while negotiating a numbered copy with concurrent writers.
+pub async fn publish_paste(
+    fs: &dyn WorkspaceFileSystem,
+    parent: &str,
+    stage: &str,
+    name: &str,
+    remote: bool,
+) -> Result<String> {
+    validate_paste_name(name, remote)?;
+    if fs.path_kind_no_follow(stage).await? != Some(WorkspacePathKind::Directory) {
+        bail!("Clipboard staging directory is unavailable");
+    }
+    // SFTP v3 servers can implement no-replace directory rename with a
+    // separate existence check. Serialize clipboard publications on this host.
+    let lock = write_guard(format!("clipboard-publish:{parent}"));
+    let _guard = lock.lock().await;
+    let mut staged = fs.join_path(stage, &["item"]);
+    let (stem, suffix) = name
+        .rfind('.')
+        .filter(|&i| i != 0)
+        .map_or((name, ""), |i| name.split_at(i));
+    for index in 0u64.. {
+        let child = if index == 0 {
+            name.to_owned()
+        } else {
+            format!("{stem} ({index}){suffix}")
+        };
+        let destination = fs.join_path(parent, &[&child]);
+        if fs.path_kind_no_follow(&destination).await?.is_some() {
+            continue;
+        }
+        let named = fs.join_path(stage, &[&child]);
+        if named != staged {
+            fs.rename(&staged, &named).await?;
+            staged = named;
+        }
+        match fs.rename_new(&staged, &destination).await {
+            Ok(()) => return Ok(destination),
+            Err(error) => {
+                if fs.path_kind_no_follow(&staged).await?.is_none()
+                    || fs.path_kind_no_follow(&destination).await?.is_none()
+                {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    bail!("Clipboard copy name exhausted")
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

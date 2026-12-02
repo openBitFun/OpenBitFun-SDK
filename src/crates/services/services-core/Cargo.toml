@@ -12,6 +12,7 @@ name = "openbitfun_services_core"
 crate-type = ["rlib"]
 
 [dependencies]
+tempfile = { workspace = true, optional = true }
 cap-std = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 zip = { workspace = true, optional = true }
@@ -127,6 +128,7 @@ local-storage = [
 memory-store = ["dep:rusqlite"]
 product-identity = ["dep:openbitfun-core-types"]
 token-usage-statistics = ["local-storage", "dep:chrono-tz"]
+offline-renderer = ["process-runtime", "dep:anyhow", "dep:tempfile", "dep:uuid"]
 process-runtime = [
     "dep:libc",
     "dep:tokio",
@@ -164,6 +166,7 @@ workspace-transfer = [
     "tokio/sync",
 ]
 workspace-runtime = [
+    "windows/Win32_Storage_FileSystem",
     "dep:anyhow",
     "dep:async-trait",
     "dep:openbitfun-runtime-ports",

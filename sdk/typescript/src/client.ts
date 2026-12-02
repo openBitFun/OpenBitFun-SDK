@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import type { InitializeResult, QueryStartParams, QueryStartResult } from "./internal/wire/index.js";
+import type { InitializeResult, QueryStartParams, QueryStartResult, RecoveryCapabilities } from "./internal/wire/index.js";
 import type { JsonRpcConnection } from "./internal/json-rpc.js";
 import { resolveHostPath } from "./internal/host-path.js";
 import { normalizeInput } from "./internal/input.js";
@@ -90,6 +90,26 @@ export class AgentClient {
     initialized: InitializeResult,
   ): AgentClient {
     return new AgentClient(connection, options, initialized);
+  }
+
+  /** Whether the Host advertises journaled batches of native Read and ExecCommand calls. */
+  async supportsNativeToolBatchRecovery(): Promise<boolean> {
+    this.#ensureOpen();
+    try {
+      const result = await this.#connection.request<RecoveryCapabilities>(
+        "capabilities/recovery", {},
+      );
+      return result.nativeToolBatchRecovery;
+    } catch (error) {
+      if (
+        error instanceof SdkError &&
+        error.stage === "protocol" &&
+        error.code === "capability_unavailable"
+      ) {
+        return false;
+      }
+      throw error;
+    }
   }
 
   async query(input: QueryInput): Promise<Query> {

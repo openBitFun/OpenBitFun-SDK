@@ -64,6 +64,10 @@ pub struct SessionMetadataPage {
     /// Acknowledges an explicit discovery refresh completed before this page.
     #[serde(default, skip_serializing_if = "is_false")]
     pub discovery_refreshed: bool,
+    /// Enabled source IDs for this local catalog. Older hosts and remote
+    /// workspaces omit the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_sources: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_query: Option<SessionCatalogQuery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,6 +122,7 @@ pub fn empty_session_metadata_page() -> SessionMetadataPage {
         discovery_diagnostics: Vec::new(),
         discovery_pending: false,
         discovery_refreshed: false,
+        discovery_sources: None,
         catalog_query: None,
         catalog_revision: None,
         catalog_reset: false,
@@ -305,6 +310,7 @@ impl PreparedSessionCatalog {
             discovery_diagnostics: Vec::new(),
             discovery_pending: false,
             discovery_refreshed: false,
+            discovery_sources: None,
             catalog_query: query.cloned(),
             catalog_revision: self.revision.clone(),
             catalog_reset,

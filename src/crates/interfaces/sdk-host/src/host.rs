@@ -460,7 +460,74 @@ impl SdkHostConnection {
         match request.method.as_str() {
             METHOD_SESSION_CREATE => self.handle_session_create(request).await,
             METHOD_SESSION_RESUME => self.handle_session_resume(request).await,
-            METHOD_QUERY_START => self.handle_query_start(request).await,
+            METHOD_QUERY_START => self.handle_query_start(request, None).await,
+            crate::protocol::METHOD_QUERY_RECOVER => {
+                if let Some(params) = self
+                    .parse_params::<crate::protocol::NativeRecoveryParams>(
+                        &request,
+                        ErrorStage::Query,
+                    )
+                    .await
+                {
+                    self.handle_query_start(request, Some(params)).await;
+                }
+            }
+            crate::protocol::METHOD_RECOVERY_CAPABILITIES => {
+                if self
+                    .parse_params::<crate::protocol::RecoveryCapabilitiesParams>(
+                        &request,
+                        ErrorStage::Protocol,
+                    )
+                    .await
+                    .is_some()
+                {
+                    self.send_success(
+                        request.id,
+                        crate::protocol::RecoveryCapabilities {
+                            native_tool_batch_recovery: self
+                                .inner
+                                .runtime
+                                .supports_native_tool_batch_recovery(),
+                        },
+                    )
+                    .await;
+                }
+            }
+            crate::protocol::METHOD_TOOL_RECOVERY => {
+                if let Some(params) = self
+                    .parse_params::<crate::protocol::NativeToolStateParams>(
+                        &request,
+                        ErrorStage::Session,
+                    )
+                    .await
+                {
+                    let result = match self.ensure_session_lease(&params.session_id).await {
+                        Ok(_) => {
+                            self.inner
+                                .runtime
+                                .native_tool_recovery(
+                                    &params.session_id,
+                                    params.reconciliation.map(Into::into),
+                                )
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match result {
+                        Ok(status) => {
+                            self.send_success(
+                                request.id,
+                                status.map(crate::protocol::NativeToolRecovery::from),
+                            )
+                            .await;
+                        }
+                        Err(error) => {
+                            self.send_runtime_error(request.id, ErrorStage::Session, error)
+                                .await
+                        }
+                    }
+                }
+            }
             METHOD_QUERY_CANCEL => self.handle_query_cancel(request).await,
             METHOD_PERMISSION_RESPOND => self.handle_permission_respond(request).await,
             METHOD_SESSION_CLOSE => self.handle_session_close(request).await,
@@ -1138,15 +1205,85 @@ impl SdkHostConnection {
         }
     }
 
-    async fn handle_query_start(&self, request: JsonRpcRequest) {
-        let emit_output = request.id.is_some();
-        let Some(params) = self
-            .parse_params::<QueryStartParams>(&request, ErrorStage::Query)
-            .await
-        else {
-            return;
+    async fn recover_native_query(
+        &self,
+        r: crate::protocol::NativeRecoveryParams,
+        lease: &SessionLease,
+    ) -> Result<DialogSubmitOutcome, RuntimeError> {
+        let invalid = |msg| {
+            RuntimeError::from(openbitfun_runtime_ports::PortError::new(
+                PortErrorKind::OutcomeUnknown,
+                msg,
+            ))
         };
-        if params.prompt.trim().is_empty() && params.images.is_empty() {
+        let status = self
+            .inner
+            .runtime
+            .native_tool_recovery(&r.session_id, None)
+            .await?
+            .ok_or_else(|| invalid("No pending native tool recovery"))?;
+        if status.round.turn_id != r.turn_id
+            || status.round.round_id != r.round_id
+            || status.execution_generation != r.execution_generation
+        {
+            return Err(invalid("Stale native tool recovery identity"));
+        }
+        if !status.round.awaiting_approval.is_empty()
+            && !self.inner.state.lock().await.permission_responses
+        {
+            return Err(invalid(
+                "The restored tool call requires a controller that can answer permissions",
+            ));
+        }
+        if status.round.reconciliation_required.is_some() {
+            return Err(invalid("Native tool outcome requires reconciliation"));
+        }
+        let result = self
+            .inner
+            .runtime
+            .recover_interrupted_turn(openbitfun_runtime_ports::AgentDialogTurnRecoveryRequest {
+                session_id: r.session_id,
+                turn_id: r.turn_id,
+                execution_generation: r.execution_generation,
+                workspace_id: lease.workspace_id.clone(),
+                workspace_path: Some(lease.workspace_path.clone()),
+                remote_connection_id: lease.remote_connection_id.clone(),
+                remote_ssh_host: lease.remote_ssh_host.clone(),
+            })
+            .await?;
+        Ok(DialogSubmitOutcome::Started {
+            session_id: result.session_id,
+            turn_id: result.turn_id,
+        })
+    }
+
+    async fn handle_query_start(
+        &self,
+        request: JsonRpcRequest,
+        recovery: Option<crate::protocol::NativeRecoveryParams>,
+    ) {
+        let emit_output = request.id.is_some();
+        let params = if let Some(r) = &recovery {
+            QueryStartParams {
+                prompt: String::new(),
+                images: vec![],
+                session_id: Some(r.session_id.clone()),
+                session_name: None,
+                agent: None,
+                cwd: None,
+                model: None,
+                output_schema: None,
+            }
+        } else {
+            let Some(params) = self
+                .parse_params::<QueryStartParams>(&request, ErrorStage::Query)
+                .await
+            else {
+                return;
+            };
+            params
+        };
+        if recovery.is_none() && params.prompt.trim().is_empty() && params.images.is_empty() {
             self.send_invalid_params(
                 request.id.clone(),
                 ErrorStage::Query,
@@ -1343,34 +1480,49 @@ impl SdkHostConnection {
             AUTO_APPROVE_ASK_CONTEXT_KEY.to_string(),
             serde_json::Value::Bool(false),
         );
+        if params.output_schema.is_none() {
+            submission_metadata.insert(
+                openbitfun_runtime_ports::CONTINUE_PARTIAL_TEXT_KEY.into(),
+                true.into(),
+            );
+        }
+        if session_lifetime == SessionLifetime::Durable && params.output_schema.is_none() {
+            submission_metadata.insert(
+                openbitfun_runtime_ports::NATIVE_TOOL_RECOVERY_KEY.into(),
+                true.into(),
+            );
+        }
         let attachments = params
             .images
             .iter()
             .map(|image_path| local_image_attachment(image_path, &session.workspace_path))
             .collect();
-        let submitted = match self
-            .inner
-            .runtime
-            .submit_dialog_turn(AgentDialogTurnRequest {
-                session_id: session_id.clone(),
-                message: params.prompt,
-                output_schema: params.output_schema.clone(),
-                original_message: None,
-                turn_id: None,
-                execution: Default::default(),
-                agent_type,
-                workspace_path: Some(session.workspace_path.clone()),
-                workspace_id: session.workspace_id.clone(),
-                remote_connection_id: session.remote_connection_id.clone(),
-                remote_ssh_host: session.remote_ssh_host.clone(),
-                policy: DialogSubmissionPolicy::for_source(AgentSubmissionSource::SdkHost),
-                reply_route: None,
-                prepended_reminders: Vec::new(),
-                attachments,
-                metadata: submission_metadata,
-            })
-            .await
-        {
+        let submission = if let Some(r) = recovery {
+            self.recover_native_query(r, &session).await
+        } else {
+            self.inner
+                .runtime
+                .submit_dialog_turn(AgentDialogTurnRequest {
+                    session_id: session_id.clone(),
+                    message: params.prompt,
+                    output_schema: params.output_schema.clone(),
+                    original_message: None,
+                    turn_id: None,
+                    execution: Default::default(),
+                    agent_type,
+                    workspace_path: Some(session.workspace_path.clone()),
+                    workspace_id: session.workspace_id.clone(),
+                    remote_connection_id: session.remote_connection_id.clone(),
+                    remote_ssh_host: session.remote_ssh_host.clone(),
+                    policy: DialogSubmissionPolicy::for_source(AgentSubmissionSource::SdkHost),
+                    reply_route: None,
+                    prepended_reminders: Vec::new(),
+                    attachments,
+                    metadata: submission_metadata,
+                })
+                .await
+        };
+        let submitted = match submission {
             Ok(outcome) => outcome,
             Err(error) => {
                 self.release_query_session(&session_id).await;
@@ -3358,7 +3510,7 @@ fn terminal_fact(
                 query_id,
                 error,
                 error_category.as_ref(),
-                error_detail.as_ref().and_then(|detail| detail.retryable),
+                error_detail.as_ref(),
             )),
         )),
         _ => None,
@@ -3369,8 +3521,13 @@ fn query_error_from_failure(
     correlation_id: &str,
     message: &str,
     category: Option<&ErrorCategory>,
-    explicit_retryable: Option<bool>,
+    detail: Option<&openbitfun_core_types::AiErrorDetail>,
 ) -> QueryResultError {
+    if detail.and_then(|d| d.recovery_constraint.as_deref())
+        == Some(openbitfun_core_types::errors::OUTCOME_UNKNOWN_CONSTRAINT)
+    {
+        return unknown_query_outcome(correlation_id, message);
+    }
     let (code, default_retryable, recovery) = match category {
         Some(ErrorCategory::Network | ErrorCategory::ProviderUnavailable) => (
             ErrorCode::ProviderUnavailable,
@@ -3394,11 +3551,20 @@ fn query_error_from_failure(
     };
     QueryResultError::new(
         code,
-        explicit_retryable.unwrap_or(default_retryable),
+        detail
+            .and_then(|d| d.retryable)
+            .unwrap_or(default_retryable),
         recovery,
         correlation_id,
         message,
     )
+}
+
+fn unknown_query_outcome(query_id: &str, message: impl Into<String>) -> QueryResultError {
+    let mut error =
+        QueryResultError::new(ErrorCode::ActionRequired, false, None, query_id, message);
+    error.data.outcome_certainty = OutcomeCertainty::Unknown;
+    error
 }
 
 fn query_error_from_runtime(
@@ -3406,6 +3572,9 @@ fn query_error_from_runtime(
     error: RuntimeError,
     context: &str,
 ) -> QueryResultError {
+    if matches!(&error, RuntimeError::Port(port) if port.kind == PortErrorKind::OutcomeUnknown) {
+        return unknown_query_outcome(query_id, format!("{context}: {}", error.into_message()));
+    }
     let (code, retryable, recovery) = runtime_error_facts(&error);
     QueryResultError::new(
         code,

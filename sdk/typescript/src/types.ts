@@ -106,6 +106,24 @@ export interface SessionCreateInput {
   agent?: string;
 }
 
+export interface InterruptedToolCall {
+  sessionId: string;
+  turnId: string;
+  roundId: string;
+  toolCallId: string;
+  toolName: string;
+  arguments: unknown;
+}
+
+export interface NativeToolRecovery {
+  sessionId: string;
+  turnId: string;
+  roundId: string;
+  executionGeneration: number;
+  reconciliationRequired: InterruptedToolCall | null;
+  awaitingApproval: readonly InterruptedToolCall[];
+}
+
 export interface TurnInput {
   prompt: Input;
   outputSchema?: JsonSchema;

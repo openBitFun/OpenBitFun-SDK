@@ -47,6 +47,8 @@ pub mod managed_runtime;
 pub mod markdown;
 #[cfg(feature = "memory-store")]
 pub mod memory_store;
+#[cfg(feature = "offline-renderer")]
+pub mod offline_renderer;
 #[cfg(feature = "permission")]
 pub mod permission_store;
 #[cfg(feature = "local-storage")]

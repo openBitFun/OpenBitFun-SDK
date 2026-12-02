@@ -19,6 +19,10 @@ mod hook_function;
 mod local_workspace_snapshot;
 #[cfg(feature = "permission")]
 mod permission;
+#[cfg(any(feature = "permission", feature = "agent-api"))]
+mod tool_recovery;
+#[cfg(any(feature = "permission", feature = "agent-api"))]
+pub use tool_recovery::*;
 #[cfg(feature = "plugin-runtime")]
 mod plugin;
 #[cfg(feature = "product-search")]

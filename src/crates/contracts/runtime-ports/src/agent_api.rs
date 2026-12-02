@@ -1,5 +1,8 @@
 use super::*;
 
+/// Preserve already delivered text in history before continuing a broken stream.
+pub const CONTINUE_PARTIAL_TEXT_KEY: &str = "continue_partial_text";
+
 /// Reserved turn metadata/context key used to carry a provider-neutral JSON
 /// output schema through persistence and interrupted-turn recovery.
 pub const OUTPUT_SCHEMA_CONTEXT_KEY: &str = "openbitfun_output_schema";
@@ -2017,6 +2020,22 @@ pub trait AgentDialogTurnPort: Send + Sync {
         Err(PortError::new(
             PortErrorKind::NotAvailable,
             "dialog turn steering is not supported by this provider",
+        ))
+    }
+
+    /// Ordered, journaled Read/ExecCommand batches in durable local text turns.
+    fn supports_native_tool_batch_recovery(&self) -> bool {
+        false
+    }
+
+    async fn native_tool_recovery(
+        &self,
+        _session_id: &str,
+        _reconciliation: Option<crate::ToolReconciliation>,
+    ) -> PortResult<Option<crate::NativeToolRecovery>> {
+        Err(PortError::new(
+            PortErrorKind::NotAvailable,
+            "Native tool recovery is unavailable",
         ))
     }
 

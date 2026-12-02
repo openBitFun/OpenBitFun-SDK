@@ -40,6 +40,38 @@ It does not start the CLI or the Node/Bun Plugin Host, and it does not implement
 another Agent Runtime. The managed native Host adapts this package to the
 existing `agent-runtime::sdk` API.
 
+## Recover a native tool turn after Host exit
+
+A durable local Session can resume a plain-text Turn whose interrupted model round requested only native `Read` and/or `ExecCommand` calls. Recreate the client with the original workspace and model. Check `await client.supportsNativeToolBatchRecovery()` before offering recovery. A positive response describes the Host implementation. The session journal determines which calls can resume.
+
+```ts
+if (!await client.supportsNativeToolBatchRecovery()) {
+  throw new Error("This Host does not advertise native tool batch recovery");
+}
+const session = await client.sessions.resume(sessionId);
+const state = await session.toolRecovery();
+if (state) {
+  const call = state.reconciliationRequired;
+  if (call) {
+    const confirmed = await lookupExternalOperation(call); // application-owned lookup
+    if (!confirmed) return; // keep the Turn pending
+    await session.reconcileToolResult(call, confirmed.result, confirmed.isError);
+  }
+  const query = await session.recoverToolTurn(state);
+  for await (const event of query) {
+    if (event.type === "permission_request") {
+      const decision = await askUser(event);
+      await query.respondPermission(event.requestId, { decision });
+    }
+  }
+  const result = await query.result(); // result.turnId === state.turnId
+}
+```
+
+The Host checkpoints each result in call order before admitting the next tool. After reopening, it reuses the saved prefix and requires fresh permission for each unstarted call. Once dispatch begins, the application verifies the outcome using the session, turn, round and call IDs before supplying the result. A saved result goes directly back into the original turn. A second Host exit invalidates an older recovery generation. Query and operation IDs belong to the new connection. A live terminal process or PTY handle may also have been lost with the Host.
+
+`toolRecovery()` returns `null` for a settled or new Session. Inconsistent evidence or an unfinished legacy Turn with no dispatch record raises an error. Inspect external effects before proceeding. Rounds containing other tools, subagents, structured output and remote workspaces use their existing host recovery behavior. With older Hosts that lack discovery, the capability query returns `false`. Existing direct calls retain their previous behavior. Transport and initialization failures remain errors.
+
 ## Repository usage
 
 Build the private SDK and `openbitfun-sdk-host`, then stage that already-built Host
@@ -189,3 +221,7 @@ protocol with `ts-rs`. Runtime validators are generated from those same
 bindings, while only JSON-RPC envelope and cross-field semantic checks remain
 hand-written. The generated sources are deliberately not the public API and
 are not checked in.
+
+If the Host cannot persist the result of a journaled native tool call, the Query fails with `error.code === "action_required"`, `error.outcomeCertainty === "unknown"` and `error.retryable === false`. After restoring storage access, reopen the session and reconcile the external result before resuming the turn. The [cross-SDK parity test](../rust/README.md#check-compatibility-with-the-product-sdk-host) exercises this path and cancellation during approval.
+
+Run `pnpm --dir sdk/typescript smoke:recovery` to exercise native process exits with the staged Host. The approved-before-dispatch fixture holds the journal write back until the original Host exits. The read fixture uses file access timestamps on an atime-enabled temporary volume.

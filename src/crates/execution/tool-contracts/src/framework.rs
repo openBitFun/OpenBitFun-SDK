@@ -2627,6 +2627,11 @@ fn miniapp_context_read_root(user_message_metadata: Option<&serde_json::Value>) 
     Some(format!("{MINIAPP_CONTEXT_ROOT}/{scope}"))
 }
 
+/// The host stamps this owner when creating the personal whiteboard session.
+pub fn is_personal_whiteboard_session(owner: Option<&str>) -> bool {
+    owner.is_some_and(|owner| owner.starts_with("miniapp-agent:builtin-mind-map:"))
+}
+
 /// Restrictions for one agent turn, keyed on whether it belongs to a MiniApp.
 ///
 /// Turns outside the MiniApp agent bridge keep the unrestricted default set.
@@ -2637,8 +2642,15 @@ pub fn miniapp_agent_run_tool_restrictions(
     if !is_miniapp_headless_agent_run(user_message_metadata, session_created_by) {
         return ToolRuntimeRestrictions::default();
     }
-    if is_miniapp_market_strict_agent_run(user_message_metadata) {
+    // Session ownership is stamped by the MiniApp host and survives subsequent turns.
+    let whiteboard = is_personal_whiteboard_session(session_created_by);
+    if whiteboard || is_miniapp_market_strict_agent_run(user_message_metadata) {
         let mut restrictions = miniapp_market_strict_agent_tool_restrictions();
+        if whiteboard {
+            restrictions.allowed_tool_names = ["ProposeWhiteboardChanges".to_owned()]
+                .into_iter()
+                .collect();
+        }
         if let Some(read_root) = miniapp_context_read_root(user_message_metadata) {
             restrictions.miniapp_context_scope = read_root
                 .rsplit_once('/')
@@ -3110,6 +3122,26 @@ mod tests {
         assert!(restrictions.is_tool_allowed("WebFetch"));
         assert!(restrictions.is_tool_allowed("Write"));
         assert!(!restrictions.is_tool_allowed("AskUserQuestion"));
+    }
+
+    #[test]
+    fn whiteboard_agent_only_has_its_proposal_and_current_snapshot() {
+        let owner = Some("miniapp-agent:builtin-mind-map:run-1");
+        let meta =
+            json!({"surface":"miniapp_agent","contextScope":"0123456789abcdef0123456789abcdef"});
+        let scoped = miniapp_agent_run_tool_restrictions(Some(&meta), owner);
+        assert_eq!(scoped.allowed_tool_names.len(), 3);
+        for tool in ["Read", "Grep", "ProposeWhiteboardChanges"] {
+            assert!(scoped.is_tool_allowed(tool));
+        }
+        assert_eq!(
+            scoped.path_policy.read_roots,
+            [".miniapp-context/0123456789abcdef0123456789abcdef"]
+        );
+        let missing = miniapp_agent_run_tool_restrictions(None, owner);
+        assert!(!missing.is_tool_allowed("Read"));
+        assert!(!missing.is_tool_allowed("ExecCommand"));
+        assert!(!scoped.is_tool_allowed("MiniAppBrowser"));
     }
 
     #[test]

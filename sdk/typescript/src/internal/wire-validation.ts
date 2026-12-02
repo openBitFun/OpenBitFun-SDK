@@ -13,6 +13,8 @@ import type {
 import {
   isErrorData as isGeneratedErrorData,
   isInitializeResult,
+  isNativeToolRecovery,
+  isRecoveryCapabilities,
   isPermissionRespondResult,
   isQueryCancelResult,
   isQueryEventParams,
@@ -38,6 +40,11 @@ export function validateResponseResult<T>(method: string, value: unknown): T {
     case "session/create":
     case "session/resume":
       return validateSessionCreateResult(value) as T;
+    case "capabilities/recovery":
+      return validateWireValue(isRecoveryCapabilities, value, "recovery capabilities") as T;
+    case "session/toolRecovery":
+      return (value === null ? null : validateWireValue(isNativeToolRecovery, value, "tool recovery")) as T;
+    case "query/recover":
     case "query/start":
       return validateQueryStartResult(value) as T;
     case "query/cancel":

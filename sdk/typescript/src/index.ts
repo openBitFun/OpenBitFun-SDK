@@ -8,6 +8,8 @@ export type {
   AgentModelOptions,
   AgentModelProvider,
   Input,
+  InterruptedToolCall,
+  NativeToolRecovery,
   JsonSchema,
   AssistantTextDelta,
   OutcomeCertainty,

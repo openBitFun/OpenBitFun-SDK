@@ -42,6 +42,9 @@ pub enum ErrorCategory {
     Unknown,
 }
 
+/// The runtime cannot confirm whether the operation took effect.
+pub const OUTCOME_UNKNOWN_CONSTRAINT: &str = "outcome_unknown";
+
 /// Structured AI error details for user-facing recovery and diagnostics.
 ///
 /// Keep this shape provider-agnostic: stable categories drive UI behavior while

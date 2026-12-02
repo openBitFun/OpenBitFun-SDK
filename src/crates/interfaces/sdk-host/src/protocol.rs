@@ -11,6 +11,9 @@ pub const PROTOCOL_VERSION: u32 = 6;
 pub const METHOD_INITIALIZE: &str = "initialize";
 pub const METHOD_SESSION_CREATE: &str = "session/create";
 pub const METHOD_SESSION_RESUME: &str = "session/resume";
+pub const METHOD_QUERY_RECOVER: &str = "query/recover";
+pub const METHOD_RECOVERY_CAPABILITIES: &str = "capabilities/recovery";
+pub const METHOD_TOOL_RECOVERY: &str = "session/toolRecovery";
 pub const METHOD_QUERY_START: &str = "query/start";
 pub const METHOD_QUERY_CANCEL: &str = "query/cancel";
 pub const METHOD_PERMISSION_RESPOND: &str = "permission/respond";
@@ -302,6 +305,17 @@ impl HostCapabilities {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryCapabilitiesParams {}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryCapabilities {
+    pub native_tool_batch_recovery: bool,
+}
+
 /// Persistence boundary of a Session visible through the internal Host candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -455,6 +469,114 @@ impl SessionCreateResult {
             workspace_id: created.workspace_id,
             project_workspace_path: created.project_workspace_path,
             execution_target: created.execution_target,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct NativeRecoveryParams {
+    pub session_id: String,
+    pub turn_id: String,
+    pub round_id: String,
+    pub execution_generation: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct NativeToolStateParams {
+    pub session_id: String,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    #[serde(default)]
+    pub reconciliation: Option<ReconcileToolResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ReconcileToolResult {
+    pub call: InterruptedToolCall,
+    #[cfg_attr(feature = "ts", ts(type = "unknown"))]
+    pub result: serde_json::Value,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct InterruptedToolCall {
+    pub session_id: String,
+    pub turn_id: String,
+    pub round_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    #[cfg_attr(feature = "ts", ts(type = "unknown"))]
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct NativeToolRecovery {
+    pub session_id: String,
+    pub turn_id: String,
+    pub round_id: String,
+    pub execution_generation: u32,
+    pub reconciliation_required: Option<InterruptedToolCall>,
+    pub awaiting_approval: Vec<InterruptedToolCall>,
+}
+
+impl From<InterruptedToolCall> for openbitfun_runtime_ports::InterruptedCall {
+    fn from(call: InterruptedToolCall) -> Self {
+        Self {
+            session_id: call.session_id,
+            turn_id: call.turn_id,
+            round_id: call.round_id,
+            tool_call_id: call.tool_call_id,
+            tool_name: call.tool_name,
+            arguments: call.arguments,
+        }
+    }
+}
+
+impl From<openbitfun_runtime_ports::InterruptedCall> for InterruptedToolCall {
+    fn from(call: openbitfun_runtime_ports::InterruptedCall) -> Self {
+        Self {
+            session_id: call.session_id,
+            turn_id: call.turn_id,
+            round_id: call.round_id,
+            tool_call_id: call.tool_call_id,
+            tool_name: call.tool_name,
+            arguments: call.arguments,
+        }
+    }
+}
+impl From<ReconcileToolResult> for openbitfun_runtime_ports::ToolReconciliation {
+    fn from(input: ReconcileToolResult) -> Self {
+        Self {
+            call: input.call.into(),
+            result: input.result,
+            is_error: input.is_error,
+        }
+    }
+}
+
+impl From<openbitfun_runtime_ports::NativeToolRecovery> for NativeToolRecovery {
+    fn from(state: openbitfun_runtime_ports::NativeToolRecovery) -> Self {
+        let round = state.round;
+        Self {
+            session_id: round.session_id,
+            turn_id: round.turn_id,
+            round_id: round.round_id,
+            execution_generation: state.execution_generation,
+            reconciliation_required: round.reconciliation_required.map(Into::into),
+            awaiting_approval: round
+                .awaiting_approval
+                .into_iter()
+                .map(Into::into)
+                .collect(),
         }
     }
 }

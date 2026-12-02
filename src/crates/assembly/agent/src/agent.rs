@@ -1,10 +1,11 @@
 use crate::{
     permissions,
+    recovery::{BatchJournal, InterruptedCall, RoundRecord, ToolRecovery},
     storage::Records,
     tool_batch::{read_definition, ToolBatch},
     ModelProvider, Tool, TurnTokenUsage,
 };
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use openbitfun_agent_runtime::{
     event_queue::{EventQueue, SessionEventReceiver},
     message::{Message, MessageSemanticKind},
@@ -220,6 +221,44 @@ impl Session {
         &self.id
     }
 
+    /// Inspect an interrupted tool round without dispatching tools or contacting the model.
+    pub async fn tool_recovery(&self) -> Result<Option<ToolRecovery>> {
+        Ok(self
+            .records
+            .try_lock()
+            .context("session is busy")?
+            .pending_round()
+            .await?
+            .map(|r| r.status()))
+    }
+
+    /// Supply the result verified with the external system. This operation never invokes the tool.
+    pub async fn reconcile_tool_result(
+        &self,
+        call: &InterruptedCall,
+        result: serde_json::Value,
+        is_error: bool,
+    ) -> Result<()> {
+        let records = self.records.try_lock().context("session is busy")?;
+        ensure!(
+            !records.write_failed,
+            "reopen the session before reconciling"
+        );
+        let mut round = records
+            .pending_round()
+            .await?
+            .ok_or_else(|| anyhow!("no pending tool recovery"))?;
+        round
+            .reconcile(&records.journal_path(), call, result, is_error)
+            .await
+    }
+
+    /// Continue the original turn. Unstarted calls return through one-time approval;
+    /// an ambiguous invocation stays blocked until its result has been reconciled.
+    pub async fn recover_tool_turn(&self, turn_id: &str, cancel: CancellationToken) -> TurnResult {
+        self.drive(turn_id.to_owned(), None, cancel).await
+    }
+
     /// Dropping this future cancels the turn. The task retains the session's
     /// writer through permission cleanup and durable settlement.
     pub async fn run(
@@ -240,13 +279,21 @@ impl Session {
         prompt: impl Into<String>,
         cancel: CancellationToken,
     ) -> TurnResult {
+        self.drive(Uuid::new_v4().to_string(), Some(prompt.into()), cancel)
+            .await
+    }
+
+    async fn drive(
+        &self,
+        turn_id: String,
+        prompt: Option<String>,
+        cancel: CancellationToken,
+    ) -> TurnResult {
         let providers = self.agent.0.clone();
         let records = self.records.clone();
         let id = self.id.clone();
-        let prompt = prompt.into();
         let token = cancel.child_token();
         let _on_drop = token.clone().drop_guard();
-        let turn_id = Uuid::new_v4().to_string();
         let worker_id = turn_id.clone();
         let task = tokio::spawn(async move {
             let turn_id = worker_id;
@@ -260,30 +307,63 @@ impl Session {
                 !records.write_failed,
                 "session checkpoint failed; reopen the session before continuing"
             );
-            let ts = now();
-            let user_message = Message::user(prompt.clone())
-                .with_turn_id(turn_id.clone())
-                .with_semantic_kind(MessageSemanticKind::ActualUserInput);
-            let mut turn = DialogTurnData::new_with_kind(
-                DialogTurnKind::UserDialog,
-                turn_id.clone(),
-                records.turns.len(),
-                id.clone(),
-                Some(records.metadata.agent_type.clone()),
-                UserMessageData {
-                    id: user_message.id.clone(),
-                    content: prompt.clone(),
-                    timestamp: ts,
-                    metadata: None,
-                },
-            );
-            ensure!(
-                records
-                    .turns
-                    .last()
-                    .map_or(true, |t| t.status != TurnStatus::InProgress),
-                "previous turn requires recovery"
-            );
+            let (mut turn, pending) = if let Some(prompt) = prompt {
+                ensure!(
+                    records
+                        .turns
+                        .last()
+                        .map_or(true, |t| t.status != TurnStatus::InProgress),
+                    "previous turn requires recovery"
+                );
+                let ts = now();
+                let user_message = Message::user(prompt.clone())
+                    .with_turn_id(turn_id.clone())
+                    .with_semantic_kind(MessageSemanticKind::ActualUserInput);
+                let turn = DialogTurnData::new_with_kind(
+                    DialogTurnKind::UserDialog,
+                    turn_id.clone(),
+                    records.turns.len(),
+                    id.clone(),
+                    Some(records.metadata.agent_type.clone()),
+                    UserMessageData {
+                        id: user_message.id.clone(),
+                        content: prompt.clone(),
+                        timestamp: ts,
+                        metadata: None,
+                    },
+                );
+                records.messages.push(user_message);
+                (turn, None)
+            } else {
+                let record = records
+                    .pending_round()
+                    .await?
+                    .ok_or_else(|| anyhow!("no interrupted tool batch"))?;
+                ensure!(record.turn_id == turn_id, "stale tool recovery turn");
+                ensure!(
+                    records.metadata.model_name == providers.model.model_id(),
+                    "restore the original model before resuming"
+                );
+                usage = record.usage.clone();
+                let status = record.status();
+                if let Some(call) = status.reconciliation_required {
+                    return Ok((
+                        TurnOutcome::OutcomeUnknown(anyhow!(
+                            "tool {} ({}) requires reconciliation",
+                            call.tool_name,
+                            call.tool_call_id
+                        )),
+                        usage,
+                    ));
+                }
+                ensure!(
+                    status.awaiting_approval.iter().all(
+                        |c| c.tool_name == "Read" || providers.tools.contains_key(&c.tool_name)
+                    ),
+                    "restore the original tool registration before resuming"
+                );
+                (records.turns.last().unwrap().clone(), Some(record))
+            };
             let mut admission = providers.execution.admit_turn(
                 &id,
                 ActiveDialogTurn::new(
@@ -292,15 +372,14 @@ impl Session {
                     None,
                     None,
                     records.metadata.agent_type.clone(),
-                    prompt.clone(),
+                    turn.user_message.content.clone(),
                     None,
                     DialogSubmissionPolicy::for_source(AgentSubmissionSource::SdkHost),
                     None,
                 ),
             );
-            records.messages.push(user_message);
             let result = providers
-                .execute_turn(&mut records, &turn, &token, &mut usage)
+                .execute_turn(&mut records, &turn, &token, &mut usage, pending)
                 .await;
             let mut outcome = match result {
                 Ok(text) => {
@@ -308,7 +387,9 @@ impl Session {
                     TurnOutcome::Completed(text)
                 }
                 Err(error) => {
-                    records.close_incomplete_tools();
+                    if !records.write_failed {
+                        records.close_incomplete_tools();
+                    }
                     turn.end_time = Some(now());
                     turn.error = Some(error.to_string());
                     if records.write_failed {
@@ -324,6 +405,9 @@ impl Session {
             };
             if !records.write_failed {
                 if let Err(error) = records.checkpoint(&turn).await {
+                    outcome = TurnOutcome::OutcomeUnknown(error);
+                } else if let Err(error) = records.clear_journal().await {
+                    records.write_failed = true;
                     outcome = TurnOutcome::OutcomeUnknown(error);
                 }
             }
@@ -352,7 +436,21 @@ impl AgentInner {
         turn: &DialogTurnData,
         token: &CancellationToken,
         usage: &mut Option<TurnTokenUsage>,
+        pending: Option<RoundRecord>,
     ) -> Result<String> {
+        if let Some(record) = pending {
+            let saved = record.checkpointed_results(&records.messages)?;
+            let calls = record.calls.clone();
+            let round_id = record.round_id.clone();
+            let journal = BatchJournal::new(records.journal_path(), record);
+            let batch = self.tool_batch(&calls, &journal, turn, &round_id, token);
+            let result = batch.execute().await;
+            if journal.unsettled().await {
+                records.write_failed = true;
+            }
+            let messages = result?;
+            records.messages.extend(messages.into_iter().skip(saved));
+        }
         records.checkpoint(turn).await?;
         let mut lifecycle = TurnExecution::new(0, 0);
         let mut final_text = String::new();
@@ -384,6 +482,30 @@ impl AgentInner {
             bail!("turn ended: {reason}")
         }
         Ok(final_text)
+    }
+
+    fn tool_batch<'a>(
+        &'a self,
+        calls: &'a [openbitfun_agent_runtime::message::ToolCall],
+        journal: &'a BatchJournal,
+        turn: &'a DialogTurnData,
+        round: &'a str,
+        token: &'a CancellationToken,
+    ) -> ToolBatch<'a> {
+        ToolBatch {
+            journal,
+            calls,
+            tools: &self.tools,
+            reader: &self.reader,
+            workspace: &self.workspace,
+            project: &self.project,
+            agent_id: turn.agent_type.as_deref().unwrap_or("agent"),
+            session: &turn.session_id,
+            turn: &turn.turn_id,
+            round,
+            permissions: &self.permissions,
+            cancel: token,
+        }
     }
 
     async fn execute_round(
@@ -487,19 +609,17 @@ impl AgentInner {
         .with_round_id(round.round_id.clone());
         assistant.metadata.reasoning_content_kind = output.reasoning_content_kind;
         assistant.metadata.thinking_signature = output.thinking_signature;
-        let batch = ToolBatch {
-            calls: &calls,
-            tools: &self.tools,
-            reader: &self.reader,
-            workspace: &self.workspace,
-            project: &self.project,
-            agent_id: turn.agent_type.as_deref().unwrap_or("agent"),
-            session: &turn.session_id,
-            turn: &turn.turn_id,
-            round: &round.round_id,
-            permissions: &self.permissions,
-            cancel: token,
-        };
+        let journal = BatchJournal::new(
+            records.journal_path(),
+            RoundRecord::new(
+                &turn.session_id,
+                &turn.turn_id,
+                &round.round_id,
+                &calls,
+                usage.clone(),
+            ),
+        );
+        let batch = self.tool_batch(&calls, &journal, turn, &round.round_id, token);
         let phase = run_round_tools(
             !calls.is_empty(),
             token,
@@ -511,7 +631,11 @@ impl AgentInner {
             },
             batch.execute(),
         )
-        .await?;
+        .await;
+        if journal.unsettled().await {
+            records.write_failed = true;
+        }
+        let phase = phase?;
         if !phase.assistant_committed {
             records.messages.push(assistant)
         }

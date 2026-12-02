@@ -4,6 +4,42 @@ Use `openbitfun-agent` with the `in-process` feature to embed a text-model agent
 
 Earlier source checkouts used `LocalAgent` and `LocalSession`. Change the Cargo feature from `local` to `in-process` and update Rust imports to `Agent` and `Session`. Existing sessions reopen with the same workspace, data directory, and session ID.
 
+## Crate and feature boundaries for the first release
+
+| Consumer | Entry point | Compatibility scope |
+| --- | --- | --- |
+| Embedded application | `openbitfun-agent` with `in-process` | The crate-root exports for building agents, supplying models and tools, driving sessions, handling permissions, and inspecting turn outcomes and recovery. The independent consumer exercises this surface by package version. |
+| Custom runtime host | `openbitfun-agent-runtime` with `agent-runtime`, via `sdk` | Preview port-backed facade. Host authors supply the session, execution and service implementations. Pin the version while this facade evolves. |
+| Product assembly | `records`, `permissions`, `recovery`, the `permissions` and `recovery-records` features, and lower-level crate modules | Shared implementation and persistence helpers. Product and SDK releases must continue to read supported session data even when these Rust helpers change. |
+
+The runtime feature currently brings in the native Hook engine, including Tokio
+process support on supported hosts. Its builder and preview facade expose the
+hook registry. Embedding a model or tool does not register product hooks. Keep
+this dependency explicit for the first release. A future process-free profile
+would need to separate the registry contracts from command execution and build
+both the embedded consumer and a hook-enabled host independently.
+
+Application tools use `Tool::new` and `ToolContext`. Product-specific command
+permission rules, deferred catalog presentation and tool-path guidance belong
+to product assembly and its supporting crates. Packaging those crates as
+transitive dependencies grants no API stability commitment to their policies.
+
+### Turn control and structured results
+
+Use `run_turn` and a cancellation token for the current embedded API. Session
+events and the Agent permission mailbox have separate lifetimes. A per-turn
+control handle can be added once it can expose the turn ID before the first
+event, route approvals correctly across concurrent sessions, and preserve
+durable settlement when the caller drops it. Those are the acceptance cases
+for adding that handle.
+
+Rust typed tool arguments and return values are available today. Typed
+**model output** requires a schema in the model request and validation before
+the Turn is persisted as completed. The embedded `ModelProvider::stream`
+currently accepts messages and tools. Keep model output text-based until the
+provider contract and the stored result cover both valid output and schema
+failure. The product TypeScript Host already accepts `outputSchema`.
+
 ## Build the independent consumer
 
 From the OpenBitFun checkout, run the following with Rust/Cargo, Node.js and Python 3.11+ (or Python 3.9+ with `tomli`). The temporary volume must record file access times so that the smoke test can distinguish a real read from a denied read.
@@ -58,7 +94,21 @@ Applications can implement `ModelProvider` and use `AgentBuilder::from_provider`
 
 `session.run_turn(prompt, token)` returns a `TurnResult` with the session and turn IDs, the sum of reported round usage (absent when no usage was reported), and a `TurnOutcome`. A completed turn carries text. Cancellation stops further work and may follow previously completed effects. A failed turn carries its error. An unknown outcome requires checking the saved session and any external effects before retrying. `session.run` remains the text-returning shortcut.
 
-The [runnable consumer](smoke/main.rs) includes approval handling and both model paths. Desktop and CLI supply their product tool catalogs, routing, hooks and context-management policies through their existing assembly. Stored sessions needing an interrupted-turn repair or a remote execution target require the owning host.
+The [runnable consumer](smoke/main.rs) includes approval handling and both model paths. Desktop and CLI supply their product tool catalogs, routing, hooks and context-management policies through their existing assembly. Stored sessions with a remote execution target require the owning host.
+
+## Recover an interrupted tool call
+
+After an embedded process exits, reopen the session with the original model and application tools and call `session.tool_recovery().await?`. If it returns `Some(recovery)`, keep the original turn ID. The session holds its writer lease while the application inspects and settles the interruption.
+
+| Recovery state | Application action |
+| --- | --- |
+| `reconciliation_required` contains a call | Look up the operation in the external system using its session, turn, round, and tool-call IDs. Supply the confirmed result with `session.reconcile_tool_result(&call, value, is_error).await?`. Leave the turn pending if the external outcome is unknown. |
+| Calls in `awaiting_approval` | Subscribe to permissions before driving recovery. Each outstanding valid call gets a new one-time approval request, even if the prior process received approval just before it exited. |
+| All tool results recorded | Continue the original turn. The model receives the recorded results in call order. |
+
+Drive `session.recover_tool_turn(&recovery.turn_id, token)` alongside the permission handler as for a new turn. It returns the original turn ID, checkpointed usage plus newly reported usage, and a typed outcome. An outstanding ambiguous call returns `TurnOutcome::OutcomeUnknown` before any callback or model request. Repeating a matching reconciliation while the round is pending is safe. Starting a fresh turn is blocked until settlement.
+
+The SDK records dispatch before entering the callback, so an interruption in that small interval also requires reconciliation. Store the invocation identity with each external write, or pass it as the external system’s idempotency key. The originating application owns that lookup. This recovery path covers process exit during a checkpointed tool batch. Missing, inconsistent, or incompatible evidence produces a restore error. Use a product Host with the embedded recovery guard when sharing a data root. It defers opening the session until the originating application settles the turn.
 
 ## Check compatibility with the product SDK Host
 
@@ -66,8 +116,14 @@ After building the TypeScript SDK, run these commands in the product checkout wi
 
 ```sh
 cargo build --locked -p openbitfun-sdk-host-app --bin openbitfun-sdk-host
+node sdk/rust/smoke/run.mjs "$work/rehearsal/target/debug/export-consumer" target/debug/openbitfun-sdk-host
 pnpm --dir sdk/typescript stage:host ../../target/debug/openbitfun-sdk-host
 OPENBITFUN_SMOKE_RUST_CONSUMER="$work/rehearsal/target/debug/export-consumer" pnpm --dir sdk/typescript smoke:node
+pnpm --dir sdk/typescript smoke:parity "$work/rehearsal/target/debug/export-consumer"
 ```
 
-This checks a live writer conflict, then transfers a real Host session to the independent consumer and verifies a second approved read.
+The crash fixtures reopen interrupted embedded sessions in a separate process, count external writes and approval requests, and check product Host access before and after settlement. The TypeScript smoke also checks a live writer conflict and transfers a completed Host session to the independent consumer for a second approved read.
+
+The parity test runs the same scripted model against independent Rust consumer and product Host processes. It cancels a pending approval, then exercises a separate turn where the ticket write succeeds and the tool result cannot be saved. It checks the SDK outcome, persisted turn, model requests, and external ticket count before and after reopening.
+
+The same parity test drops an SSE connection after the caller observes a text prefix. Both SDKs continue from that prefix and preserve it in the reopened transcript. Within one model round, a repeated tool-call ID yields one execution. Two distinct IDs with identical arguments yield two executions. The test checks provider-reported usage across both model requests.

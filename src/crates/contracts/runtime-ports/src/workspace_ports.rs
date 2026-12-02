@@ -252,6 +252,10 @@ pub trait WorkspaceFileSystem: Send + Sync {
     async fn remove_dir(&self, _path: &str, _recursive: bool) -> anyhow::Result<()> {
         anyhow::bail!("directory removal is not supported by this workspace filesystem")
     }
+    /// Create one directory exclusively. An existing entry must remain untouched.
+    async fn create_dir_new(&self, _path: &str) -> anyhow::Result<()> {
+        anyhow::bail!("exclusive directory creation is unsupported by this workspace filesystem")
+    }
     async fn create_dir_all(&self, _path: &str) -> anyhow::Result<()> {
         anyhow::bail!("directory creation is not supported by this workspace filesystem")
     }
@@ -260,6 +264,11 @@ pub trait WorkspaceFileSystem: Send + Sync {
     }
     async fn set_modified(&self, _path: &str, _modified: SystemTime) -> anyhow::Result<()> {
         anyhow::bail!("modification times are not supported by this workspace filesystem")
+    }
+    /// Publish a staged entry without replacing an existing destination.
+    /// Shell providers may require matching basenames on the same filesystem.
+    async fn rename_new(&self, _from: &str, _to: &str) -> anyhow::Result<()> {
+        anyhow::bail!("no-replace rename is unsupported by this workspace filesystem")
     }
     /// Move a path using provider-native rename semantics. This is not a
     /// compare-and-swap or a guarantee of cross-filesystem atomicity.

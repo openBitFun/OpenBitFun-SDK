@@ -26,7 +26,7 @@ pub struct TurnStats {
 }
 
 /// Token usage aggregated across all model rounds in one dialog turn.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnTokenUsage {
     pub input_tokens: usize,
     #[serde(skip_serializing_if = "Option::is_none")]

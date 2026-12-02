@@ -25,7 +25,8 @@ tokio-util = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
 [features]
-in-process = ["dep:futures", "dep:async-trait", "dep:serde", "dep:schemars", "dep:anyhow", "dep:openbitfun-ai-adapters", "dep:openbitfun-agent-stream",
+recovery-records = ["dep:serde", "dep:anyhow", "dep:tokio", "dep:openbitfun-runtime-ports"]
+in-process = ["recovery-records","dep:futures", "dep:async-trait", "dep:serde", "dep:schemars", "dep:anyhow", "dep:openbitfun-ai-adapters", "dep:openbitfun-agent-stream",
     "dep:openbitfun-core-types", "dep:openbitfun-runtime-ports", "dep:tool-runtime",
     "dep:tokio", "dep:tokio-util", "dep:uuid", "permissions", "openbitfun-services-core/tls-provider",
     "openbitfun-services-core/workspace-identity", "openbitfun-services-core/workspace-reader"]

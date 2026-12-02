@@ -36,6 +36,16 @@ impl SessionStorageLayout {
         self.sessions_root.join(session_id)
     }
 
+    /// While present, the embedded host owns recovery of an interrupted tool batch.
+    pub fn embedded_tool_journal(&self, session_id: &str) -> PathBuf {
+        self.session_dir(session_id)
+            .join("embedded-tool-round.json")
+    }
+
+    pub fn native_tool_journal(&self, session_id: &str) -> PathBuf {
+        self.session_dir(session_id).join("native-tool-round.json")
+    }
+
     pub fn metadata_path(&self, session_id: &str) -> PathBuf {
         self.session_dir(session_id).join("metadata.json")
     }

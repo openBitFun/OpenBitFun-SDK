@@ -2,7 +2,7 @@
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -17,22 +17,26 @@ const callId = "export-read";
 await mkdir(workspace);
 await writeFile(proof, marker);
 
-let mode, requests, fault;
+let mode, requests, fault, stopAfterCheckpoint, batch;
 function modelReply(body) {
   assert.equal(body.model, "local-fixture");
   if (mode.startsWith("custom-")) {
     const tool = body.tools.find(t => t.function.name === "record_ticket");
     assert.deepEqual(tool.function.parameters.required, ["ticket"]);
     assert.ok(body.messages.some(m => m.role === "system" && m.content === "Handle a support ticket."));
-    if (++requests === 1 && mode !== "custom-resume") {
+    if (++requests === 1 && !["custom-resume", "custom-recover"].includes(mode)) {
       const args = { ticket: mode === "custom-invalid" ? 42 : ticket };
-      return [{ role: "assistant", tool_calls: [{
-        index: 0, id: callId, type: "function",
-        function: { name: "record_ticket", arguments: JSON.stringify(args) },
-      }] }, "tool_calls"];
+      const ids = batch ? [callId, "second-ticket"] : [callId];
+      return [{ role: "assistant", tool_calls: ids.map((id, index) => ({
+        index, id, type: "function", function: { name: "record_ticket", arguments: JSON.stringify(args) },
+      })) }, "tool_calls"];
+    }
+    if (batch) {
+      assert.deepEqual(body.messages.filter(m => m.role === "tool").map(m => m.tool_call_id), [callId, "second-ticket"]);
     }
     const result = body.messages.find(m => m.role === "tool" && m.tool_call_id === callId);
     assert.ok(result);
+    if (stopAfterCheckpoint) stopAfterCheckpoint();
     if (mode === "custom-reject") assert.match(result.content, /record_ticket rejected/);
     else if (mode === "custom-invalid") assert.match(result.content, /invalid type/);
     else assert.ok(result.content.includes(`recorded ${ticket}`));
@@ -86,17 +90,50 @@ function runConsumer(config) {
     env: { ...process.env, OPENBITFUN_USER_ROOT: root, HOME: root, USERPROFILE: root },
   });
   return new Promise((resolve, reject) => {
+    if (config.cut === "saved") stopAfterCheckpoint = () => child.kill("SIGKILL");
     let stdout = "", stderr = "";
     child.stdout.on("data", data => { stdout += data; });
     child.stderr.on("data", data => { stderr += data; });
     child.once("error", reject);
     child.once("close", (code, signal) => {
-      if (fault) reject(fault);
+      stopAfterCheckpoint = undefined;
+      if (config.cut === "saved" && signal === "SIGKILL" && !fault) resolve("crashed");
+      else if (fault) reject(fault);
+      else if (config.cut && code === 86) resolve("crashed");
       else if (code === 0) resolve(stdout);
       else reject(new Error(stderr || `exit ${code}/${signal}`));
     });
     child.stdin.end(JSON.stringify(config));
   });
+}
+
+// Pass a built product host as argv[3] when running from the product checkout.
+async function checkProductHandoff(data, model, sessionId, interrupted) {
+  if (!process.argv[3]) return;
+  Object.assign(process.env, {
+    OPENBITFUN_HOME: data, OPENBITFUN_E2E_HOME: data,
+    OPENBITFUN_USER_ROOT: root, OPENBITFUN_E2E_USER_ROOT: root,
+    OPENBITFUN_E2E_STORAGE_GUARD: "1", HOME: data, USERPROFILE: data,
+    APPDATA: root, XDG_CONFIG_HOME: root,
+  });
+  const { AgentClient } = await import("../../typescript/dist/sdk/typescript/src/index.js");
+  const client = await AgentClient.start({
+    cwd: workspace, hostPath: resolve(process.argv[3]),
+    model: { provider: "openai", model: model.model, baseUrl: model.base_url, apiKey: model.api_key },
+  });
+  try {
+    if (interrupted) {
+      await assert.rejects(client.sessions.resume(sessionId), error => {
+        assert.match(error.message, /requires tool recovery in the originating embedded application/);
+        assert.equal(error.code, "action_required");
+        return true;
+      });
+    } else {
+      assert.equal((await client.sessions.resume(sessionId)).id, sessionId);
+    }
+  } finally {
+    await client.close();
+  }
 }
 
 try {
@@ -152,6 +189,45 @@ try {
     if (mode === "custom-allow") { previous = reply.session; firstTurn = reply.turn; }
     if (resume) { assert.equal(reply.session, previous); assert.notEqual(reply.turn, firstTurn); }
     console.log(`export consumer (${mode}): PASS`);
+  }
+  for (const cut of ["awaiting", "approved", "after-effect", "saved", "prefix"]) {
+    batch = cut === "prefix";
+    await writeFile(ticketLog, "");
+    mode = "custom-crash";
+    requests = 0;
+    const data = join(root, cut);
+    assert.equal(await runConsumer({model, workspace, data, mode, ticket, cut}), "crashed");
+    const restore = await readFile(join(workspace, "crash-session"), "utf8");
+    assert.equal(await readFile(ticketLog, "utf8"), ["after-effect", "saved", "prefix"].includes(cut) ? `${callId} ${ticket}\n` : "");
+    if (cut === "after-effect") {
+      // Older sessions have no dispatch evidence. Corrupt or missing evidence
+      // must never authorize another execution.
+      const projects = join(data, "projects");
+      const [project] = await readdir(projects);
+      const journal = join(projects, project, "sessions", restore, "embedded-tool-round.json");
+      const bytes = await readFile(journal);
+      await rm(journal);
+      const config = {model, workspace, data, mode: "custom-recover", ticket, restore};
+      await assert.rejects(runConsumer(config), /interrupted turn requiring recovery/);
+      const mismatch = JSON.parse(bytes);
+      mismatch.calls[0].arguments.ticket = "different ticket";
+      await writeFile(journal, JSON.stringify(mismatch));
+      await assert.rejects(runConsumer(config), /tool recovery arguments do not match/);
+      await writeFile(journal, bytes);
+      assert.equal(await readFile(ticketLog, "utf8"), `${callId} ${ticket}\n`);
+    }
+    await checkProductHandoff(data, model, restore, true);
+    mode = "custom-recover";
+    requests = 0;
+    const reply = JSON.parse(await runConsumer({model, workspace, data, mode, ticket, restore, interruption: cut, expected_call: batch ? "second-ticket" : callId}));
+    assert.equal(reply.usage.total_tokens, 22);
+    assert.equal(requests, 1);
+    assert.equal(reply.asked, ["awaiting", "approved", "prefix"].includes(cut) ? 1 : 0);
+    assert.equal(reply.answer, "verified custom-recover");
+    const expected = `${callId} ${ticket}\n` + (batch ? `second-ticket ${ticket}\n` : "");
+    assert.equal(await readFile(ticketLog, "utf8"), expected);
+    await checkProductHandoff(data, model, restore, false);
+    console.log(`export consumer (crash recovery: ${cut}): PASS`);
   }
 } finally {
   server.close();

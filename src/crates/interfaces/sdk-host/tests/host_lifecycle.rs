@@ -1315,6 +1315,22 @@ async fn failed_temporary_model_install_rolls_back_for_retry() {
 }
 
 #[tokio::test]
+async fn recovery_capabilities_require_an_implementing_port() {
+    let (host, owner, mut output) = host().await;
+    initialize(&host, &mut output).await;
+    host.handle_request(request(serde_json::json!({
+        "jsonrpc": "2.0", "id": "cap", "method": "capabilities/recovery", "params": {}
+    })))
+    .await;
+    assert_eq!(
+        output.recv().await.unwrap()["result"],
+        serde_json::json!({"nativeToolBatchRecovery": false})
+    );
+    assert!(owner.created_session_ids.lock().unwrap().is_empty());
+    host.shutdown_connection().await;
+}
+
+#[tokio::test]
 async fn resource_lifecycle_notifications_do_not_create_unaddressable_sessions() {
     let (host, owner, mut output) = host().await;
     initialize(&host, &mut output).await;
