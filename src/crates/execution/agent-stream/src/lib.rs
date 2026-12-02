@@ -85,6 +85,12 @@ impl std::error::Error for StreamProcessorError {}
 #[async_trait::async_trait]
 pub trait StreamEventSink: Send + Sync {
     async fn enqueue(&self, event: AgenticEvent, priority: Option<EventPriority>);
+
+    /// Some providers replace the argument buffer with a snapshot. Legacy sinks
+    /// receive the original ParamsPartial event in either case.
+    async fn enqueue_tool_arguments(&self, event: AgenticEvent, _is_snapshot: bool) {
+        self.enqueue(event, None).await;
+    }
 }
 
 /// Whether a provider finish_reason means the response was cut by the model's
@@ -814,9 +820,10 @@ impl StreamProcessor {
         ctx: &StreamContext,
         identity: ToolEventIdentity,
         params: String,
+        is_snapshot: bool,
     ) {
         self.event_sink
-            .enqueue(
+            .enqueue_tool_arguments(
                 AgenticEvent::ToolEvent {
                     session_id: ctx.session_id.clone(),
                     turn_id: ctx.dialog_turn_id.clone(),
@@ -825,7 +832,7 @@ impl StreamProcessor {
                     attempt_index: Some(ctx.attempt_index),
                     tool_event: ToolEventData::ParamsPartial { identity, params },
                 },
-                None,
+                is_snapshot,
             )
             .await;
     }
@@ -834,7 +841,7 @@ impl StreamProcessor {
         if let Some(run) = &mut ctx.tool_params_run {
             if let Some((params, _)) = run.pending.take() {
                 let identity = run.identity.clone();
-                self.emit_tool_params(ctx, identity, params).await;
+                self.emit_tool_params(ctx, identity, params, false).await;
             }
         }
     }
@@ -854,7 +861,7 @@ impl StreamProcessor {
         let identity = ToolEventIdentity::direct(chunk.tool_id, chunk.tool_name);
         let params = chunk.params_chunk;
         if is_snapshot {
-            self.emit_tool_params(ctx, identity, params).await;
+            self.emit_tool_params(ctx, identity, params, true).await;
             return;
         }
         let Some(run) = ctx
@@ -868,7 +875,7 @@ impl StreamProcessor {
                 identity: identity.clone(),
                 pending: None,
             });
-            self.emit_tool_params(ctx, identity, params).await;
+            self.emit_tool_params(ctx, identity, params, false).await;
             return;
         };
 
@@ -877,7 +884,7 @@ impl StreamProcessor {
             self.flush_tool_params(ctx).await;
         }
         if params.len() >= TOOL_PARAMS_MAX_BYTES {
-            self.emit_tool_params(ctx, identity, params).await;
+            self.emit_tool_params(ctx, identity, params, false).await;
             return;
         }
 

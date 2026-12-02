@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import type { InitializeResult, QueryStartParams, QueryStartResult, RecoveryCapabilities } from "./internal/wire/index.js";
 import type { JsonRpcConnection } from "./internal/json-rpc.js";
 import { resolveHostPath } from "./internal/host-path.js";
-import { normalizeInput } from "./internal/input.js";
+import { normalizeInput, outputOptions, structuredOutputCapabilities } from "./internal/input.js";
 import { SdkError } from "./errors.js";
 import { Query } from "./query.js";
 import { Session, Sessions } from "./session.js";
@@ -11,6 +11,7 @@ import type {
   AgentClientOptions,
   AgentModelOptions,
   QueryInput,
+  StructuredOutputCapabilities,
 } from "./types.js";
 
 const SUPPORTED_MODEL_PROVIDERS = new Set([
@@ -92,12 +93,16 @@ export class AgentClient {
     return new AgentClient(connection, options, initialized);
   }
 
-  /** Whether the Host advertises journaled batches of native Read and ExecCommand calls. */
-  async supportsNativeToolBatchRecovery(): Promise<boolean> {
+  /** Query the Host for the required native recovery capability. */
+  async supportsNativeToolBatchRecovery(options: { structuredOutput?: boolean; extendedTools?: boolean } = {}): Promise<boolean> {
     this.#ensureOpen();
     try {
+      if (options.extendedTools) {
+        const extended = await this.#connection.request<RecoveryCapabilities>("capabilities/extendedNativeToolRecovery", {});
+        if (!extended.nativeToolBatchRecovery || !options.structuredOutput) return extended.nativeToolBatchRecovery;
+      }
       const result = await this.#connection.request<RecoveryCapabilities>(
-        "capabilities/recovery", {},
+        options.structuredOutput ? "capabilities/structuredToolRecovery" : "capabilities/recovery", {},
       );
       return result.nativeToolBatchRecovery;
     } catch (error) {
@@ -112,13 +117,19 @@ export class AgentClient {
     }
   }
 
+  /** Query independently versioned Host support before relying on schema validation or correction. */
+  async getStructuredOutputCapabilities(): Promise<StructuredOutputCapabilities> {
+    this.#ensureOpen();
+    return structuredOutputCapabilities(this.#connection);
+  }
+
   async query(input: QueryInput): Promise<Query> {
     this.#ensureOpen();
     const normalized = normalizeInput(input.prompt);
     const params: QueryStartParams = {
       prompt: normalized.prompt,
       images: normalized.images,
-      outputSchema: input.outputSchema,
+      ...await outputOptions(this.#connection, input),
       sessionId: null,
       sessionName: null,
       agent: input.agent ?? null,

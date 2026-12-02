@@ -54,6 +54,7 @@
 "image" = { "version" = "0.25", "default-features" = false }
 "indexmap" = "2"
 "jsonrepair-rs" = { "version" = "0.2.7", "default-features" = false }
+"jsonschema" = { "version" = "0.64", "default-features" = false }
 "keyring-core" = "1.0.0"
 "libc" = "0.2"
 "log" = "0.4"

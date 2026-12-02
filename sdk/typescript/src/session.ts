@@ -7,7 +7,7 @@ import type {
   SessionResumeParams,
 } from "./internal/wire/index.js";
 import type { JsonRpcConnection } from "./internal/json-rpc.js";
-import { normalizeInput } from "./internal/input.js";
+import { normalizeInput, outputOptions } from "./internal/input.js";
 import { withTimeout } from "./internal/deadline.js";
 import { isConnectionUnusableError, SdkError } from "./errors.js";
 import { Query } from "./query.js";
@@ -159,7 +159,7 @@ export class Session {
     const params: QueryStartParams = {
       prompt: normalized.prompt,
       images: normalized.images,
-      outputSchema: input.outputSchema,
+      ...await outputOptions(this.#connection, input),
       sessionId: this.id,
     };
     const started = await this.#connection.request<QueryStartResult>(

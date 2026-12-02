@@ -1,8 +1,11 @@
 //! Execute a batch of model-requested tools through the shared permission mailbox.
-use crate::{recovery::BatchJournal, Tool, ToolContext};
+use crate::{
+    recovery::BatchJournal, turn_handle::TurnPublisher, Tool, ToolContext, ToolInvocation,
+    ToolOutcome,
+};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use openbitfun_agent_runtime::{
-    message::{Message, ToolCall, ToolResult},
+    message::{Message, MessageContent, ToolCall, ToolResult},
     permission::{PermissionRequestManager, PermissionWaitOutcome},
 };
 use openbitfun_core_types::ToolDefinition;
@@ -10,7 +13,7 @@ use openbitfun_runtime_ports::{
     PermissionReply, PermissionRequest, PermissionRequestSource, PermissionRequestSourceKind,
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use tool_runtime::{
     fs::read_file::{
@@ -41,6 +44,7 @@ pub(crate) fn read_definition() -> ToolDefinition {
 }
 
 pub(crate) struct ToolBatch<'a> {
+    pub observer: Option<&'a Arc<TurnPublisher>>,
     pub journal: &'a BatchJournal,
     pub tools: &'a BTreeMap<String, Tool>,
     pub calls: &'a [ToolCall],
@@ -55,7 +59,40 @@ pub(crate) struct ToolBatch<'a> {
     pub cancel: &'a CancellationToken,
 }
 
+#[derive(Debug)]
+struct Rejected(String);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Rejected {}
+
 impl ToolBatch<'_> {
+    fn invocation(&self, call: &ToolCall) -> ToolInvocation {
+        ToolInvocation {
+            round_id: self.round.to_owned(),
+            tool_call_id: call.tool_id.clone(),
+            tool_name: call.tool_name.clone(),
+        }
+    }
+
+    async fn dispatch(&self, call: &ToolCall) -> Result<()> {
+        self.journal.dispatch(&call.tool_id).await?;
+        if let Some(observer) = self.observer {
+            observer.start(self.invocation(call));
+        }
+        Ok(())
+    }
+
+    fn finished(&self, id: &str, outcome: ToolOutcome) {
+        if let Some(observer) = self.observer {
+            if let Ok((_, call)) = self.find_call(id) {
+                observer.finish(self.invocation(call), outcome);
+            }
+        }
+    }
+
     pub(crate) async fn execute(&self) -> Result<Vec<Message>> {
         let ids: Vec<_> = self.calls.iter().map(|c| c.tool_id.clone()).collect();
         let mut seen = std::collections::HashSet::new();
@@ -64,6 +101,18 @@ impl ToolBatch<'_> {
             "duplicate or missing tool call ID"
         );
         let mut results = self.journal.begin().await?;
+        if let Some(observer) = self.observer {
+            for (call, result) in self.calls.iter().zip(&results) {
+                if let MessageContent::ToolResult { is_error, .. } = &result.content {
+                    observer.finish(
+                        self.invocation(call),
+                        ToolOutcome::Recorded {
+                            is_error: *is_error,
+                        },
+                    );
+                }
+            }
+        }
         let ids = &ids[results.len()..];
         results.extend(
             execute_segments(
@@ -105,8 +154,11 @@ impl ToolBatch<'_> {
             round_id: self.round.into(),
             tool_call_id: id.clone(),
             cancellation: self.cancel.child_token(),
+            progress: self
+                .observer
+                .map(|o| (Arc::downgrade(o), self.invocation(c))),
         };
-        self.journal.dispatch(&id).await?;
+        self.dispatch(c).await?;
         let result = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => bail!("turn cancelled"),
@@ -171,27 +223,37 @@ impl ToolBatch<'_> {
             delegation: None,
             display_metadata,
         };
+        let observed = self.observer.map(|_| req.clone());
         let wait = self
             .permissions
             .register_batch_for_turn(vec![req], self.turn)
             .await?
             .pop()
             .context("missing approval receiver")?;
+        if let (Some(observer), Some(request)) = (self.observer, observed) {
+            observer.request(request);
+        }
+        let waiting = wait.wait();
+        tokio::pin!(waiting);
         let outcome = tokio::select! { biased;
             _ = self.cancel.cancelled() => {
                 self.permissions.cancel_request(&request_id, "turn cancelled").await?;
-                bail!("turn cancelled")
+                waiting.await
             }
-            result = wait.wait() => result,
+            result = &mut waiting => result,
         };
+        if let Some(observer) = self.observer {
+            observer.resolve(request_id, outcome.clone());
+        }
         match outcome {
             PermissionWaitOutcome::Replied(PermissionReply::Once) => (),
             PermissionWaitOutcome::Replied(PermissionReply::Reject { feedback }) => {
-                bail!(
+                return Err(Rejected(format!(
                     "{} rejected: {}",
                     call.tool_name,
                     feedback.unwrap_or_default()
-                )
+                ))
+                .into());
             }
             PermissionWaitOutcome::Cancelled { reason } => {
                 bail!("{} cancelled: {reason}", call.tool_name)
@@ -236,7 +298,7 @@ impl ToolBatch<'_> {
         let limit = number("limit", DEFAULT_READ_MAX_LINES)?.min(DEFAULT_READ_MAX_LINES);
         self.approve(order, call, "read", vec![file.into()], Default::default())
             .await?;
-        self.journal.dispatch(&call.tool_id).await?;
+        self.dispatch(call).await?;
         let path = Path::new(file);
         let relative = if path.is_absolute() {
             path.strip_prefix(self.workspace)
@@ -285,8 +347,16 @@ impl ToolBatchOperations for ToolBatch<'_> {
         self.cancel.is_cancelled()
     }
     async fn interrupted_results(&self, ids: Vec<String>) -> Vec<Message> {
+        let (outcome, reason) = if self.journal.failed() {
+            (ToolOutcome::Skipped, "previous tool checkpoint failed")
+        } else {
+            (ToolOutcome::Cancelled, "turn cancelled")
+        };
         ids.iter()
-            .map(|id| self.failed_result(id, anyhow!("turn cancelled")))
+            .map(|id| {
+                self.finished(id, outcome);
+                self.failed_result(id, anyhow!(reason))
+            })
             .collect()
     }
     fn start_unit(&self, _: &[String], _: bool) -> ToolAdmission {
@@ -300,10 +370,27 @@ impl ToolBatchOperations for ToolBatch<'_> {
         let result = self.invoke(id.clone()).await;
         // Cancellation can drop a callback after it made an external change.
         if self.journal.failed() || (self.cancel.is_cancelled() && self.journal.unsettled().await) {
+            self.finished(&id, ToolOutcome::OutcomeUnknown);
             bail!("tool outcome requires reconciliation");
         }
-        let message = result.unwrap_or_else(|e| self.failed_result(&id, e));
-        self.journal.finish(&message).await?;
+        let (message, outcome) = match result {
+            Ok(message) => (message, ToolOutcome::Completed),
+            Err(error) => {
+                let outcome = if error.is::<Rejected>() {
+                    ToolOutcome::Rejected
+                } else if self.cancel.is_cancelled() {
+                    ToolOutcome::Cancelled
+                } else {
+                    ToolOutcome::Failed
+                };
+                (self.failed_result(&id, error), outcome)
+            }
+        };
+        if let Err(error) = self.journal.finish(&message).await {
+            self.finished(&id, ToolOutcome::OutcomeUnknown);
+            return Err(error);
+        }
+        self.finished(&id, outcome);
         Ok(message)
     }
     fn failed_result(&self, id: &str, error: anyhow::Error) -> Message {

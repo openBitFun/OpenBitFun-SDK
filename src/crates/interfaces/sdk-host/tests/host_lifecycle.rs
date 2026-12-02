@@ -1509,33 +1509,58 @@ async fn query_rejects_a_non_object_output_schema_before_submission() {
 }
 
 #[tokio::test]
-async fn query_fails_when_structured_output_is_not_json() {
-    let (host, _, mut output) = host_with_output("not json", "not json").await;
+async fn query_rejects_invalid_structured_contract_before_submission() {
+    let (host, owner, mut output) = host().await;
     initialize(&host, &mut output).await;
+    for params in [
+        serde_json::json!({"prompt":"check","outputSchema":{"$ref":"file:///external.json"}}),
+        serde_json::json!({"prompt":"check","maxOutputRetries":1}),
+        serde_json::json!({"prompt":"check","outputSchema":{},"maxOutputRetries":1}),
+    ] {
+        host.handle_request(request(serde_json::json!({"jsonrpc":"2.0","id":"check","method":"query/start","params":params}))).await;
+        let error = output.recv().await.unwrap()["error"].clone();
+        assert_eq!(
+            error["data"]["code"],
+            if params.get("outputSchema").is_some() && params.get("maxOutputRetries").is_some() {
+                "capability_unavailable"
+            } else {
+                "invalid_request"
+            }
+        );
+        assert!(owner.dialog_requests.lock().unwrap().is_empty());
+    }
+}
 
-    host.handle_request(request(serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": "query-invalid-output",
-        "method": "query/start",
-        "params": {
-            "prompt": "summarize the repository",
-            "outputSchema": { "type": "object" }
-        }
-    })))
-    .await;
+#[tokio::test]
+async fn query_rejects_invalid_settled_output_from_runtime() {
+    for candidate in ["not json", "[]"] {
+        let (host, _, mut output) = host_with_output(candidate, candidate).await;
+        initialize(&host, &mut output).await;
 
-    let accepted = output.recv().await.unwrap();
-    assert_eq!(accepted["result"]["accepted"], true);
-    assert_eq!(output.recv().await.unwrap()["method"], "query/event");
-    let result = output.recv().await.unwrap();
-    assert_eq!(result["params"]["status"], "failed");
-    assert_eq!(result["params"]["output"]["text"], "not json");
-    assert!(result["params"]["output"].get("structured").is_none());
-    assert_eq!(result["params"]["error"]["data"]["code"], "internal");
-    assert_eq!(
-        result["params"]["error"]["data"]["operationId"],
-        result["params"]["operationId"]
-    );
+        host.handle_request(request(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "query-invalid-output",
+            "method": "query/start",
+            "params": {
+                "prompt": "summarize the repository",
+                "outputSchema": { "type": "object" }
+            }
+        })))
+        .await;
+
+        let accepted = output.recv().await.unwrap();
+        assert_eq!(accepted["result"]["accepted"], true);
+        assert_eq!(output.recv().await.unwrap()["method"], "query/event");
+        let result = output.recv().await.unwrap();
+        assert_eq!(result["params"]["status"], "failed");
+        assert_eq!(result["params"]["output"]["text"], candidate);
+        assert!(result["params"]["output"].get("structured").is_none());
+        assert_eq!(result["params"]["error"]["data"]["code"], "internal");
+        assert_eq!(
+            result["params"]["error"]["data"]["operationId"],
+            result["params"]["operationId"]
+        );
+    }
 }
 
 #[tokio::test]

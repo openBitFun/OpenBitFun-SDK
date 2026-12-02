@@ -95,3 +95,6 @@ pub mod turn_cancellation;
 pub mod turn_execution;
 #[cfg(feature = "agent-runtime")]
 pub mod user_questions;
+
+#[cfg(feature = "structured-output")]
+pub mod structured_output;

@@ -12,6 +12,9 @@ pub const METHOD_INITIALIZE: &str = "initialize";
 pub const METHOD_SESSION_CREATE: &str = "session/create";
 pub const METHOD_SESSION_RESUME: &str = "session/resume";
 pub const METHOD_QUERY_RECOVER: &str = "query/recover";
+pub const METHOD_OUTPUT_CAPABILITIES: &str = "capabilities/structuredOutput";
+pub const METHOD_STRUCTURED_RECOVERY_CAPABILITIES: &str = "capabilities/structuredToolRecovery";
+pub const METHOD_EXTENDED_RECOVERY_CAPABILITIES: &str = "capabilities/extendedNativeToolRecovery";
 pub const METHOD_RECOVERY_CAPABILITIES: &str = "capabilities/recovery";
 pub const METHOD_TOOL_RECOVERY: &str = "session/toolRecovery";
 pub const METHOD_QUERY_START: &str = "query/start";
@@ -307,13 +310,23 @@ impl HostCapabilities {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RecoveryCapabilitiesParams {}
+pub struct CapabilityQueryParams {}
+
+pub type RecoveryCapabilitiesParams = CapabilityQueryParams;
 
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryCapabilities {
     pub native_tool_batch_recovery: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct StructuredOutputCapabilities {
+    pub schema_validation: bool,
+    pub output_corrections: bool,
 }
 
 /// Persistence boundary of a Session visible through the internal Host candidate.
@@ -591,6 +604,9 @@ pub struct QueryStartParams {
     #[cfg_attr(feature = "ts", ts(optional, type = "Record<string, unknown>"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<serde_json::Value>,
+    #[cfg_attr(feature = "ts", ts(optional))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_retries: Option<u32>,
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     #[serde(default)]
     pub session_id: Option<String>,

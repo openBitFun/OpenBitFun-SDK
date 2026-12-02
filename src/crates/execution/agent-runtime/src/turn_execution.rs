@@ -94,6 +94,7 @@ impl TurnExecution {
                 return ControlFlow::Break(());
             }
             TurnBoundary::Continue => None,
+            TurnBoundary::OutputCorrection(text) => Some((InternalReminderKind::Generic, text)),
             TurnBoundary::Interrupted(text) => {
                 Some((InternalReminderKind::InterruptedContinue, text))
             }
@@ -115,6 +116,7 @@ pub fn should_continue_after_partial_response(reason: &str) -> bool {
 }
 
 pub enum TurnBoundary {
+    OutputCorrection(String),
     Continue,
     Finish(Option<&'static str>),
     Interrupted(String),

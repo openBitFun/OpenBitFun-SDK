@@ -532,6 +532,33 @@ impl PermissionRequestManager {
             .and_then(|pending| pending.dialog_turn_id.clone())
     }
 
+    /// Read a committed pending registration scoped to both session and turn.
+    pub async fn pending_request_for_turn(
+        &self,
+        session: &str,
+        turn: &str,
+        request_id: &str,
+    ) -> Option<PermissionRequest> {
+        let _operation = self.operations.lock().await;
+        self.pending_request_for_owner(request_id, Some((session, turn)))
+    }
+
+    fn pending_request_for_owner(
+        &self,
+        request_id: &str,
+        owner: Option<(&str, &str)>,
+    ) -> Option<PermissionRequest> {
+        self.pending
+            .get(request_id)
+            .filter(|entry| {
+                owner.is_none_or(|(session, turn)| {
+                    entry.request.session_id == session
+                        && entry.dialog_turn_id.as_deref() == Some(turn)
+                })
+            })
+            .map(|entry| entry.request.clone())
+    }
+
     fn ordered_pending_requests(
         &self,
         include: impl Fn(&PendingPermission) -> bool,
@@ -594,6 +621,36 @@ impl PermissionRequestManager {
         reply: PermissionReply,
         source: PermissionReplySource,
     ) -> Result<PermissionReplyResolution, PermissionRequestManagerError> {
+        self.resolve_reply(request_id, include_following, reply, source, None)
+            .await
+    }
+
+    /// Verify the owning session and turn under the same lock that consumes the request.
+    pub async fn reply_for_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        request_id: &str,
+        reply: PermissionReply,
+    ) -> Result<PermissionReplyResolution, PermissionRequestManagerError> {
+        self.resolve_reply(
+            request_id,
+            false,
+            reply,
+            PermissionReplySource::User,
+            Some((session_id, turn_id)),
+        )
+        .await
+    }
+
+    async fn resolve_reply(
+        &self,
+        request_id: &str,
+        include_following: bool,
+        reply: PermissionReply,
+        source: PermissionReplySource,
+        owner: Option<(&str, &str)>,
+    ) -> Result<PermissionReplyResolution, PermissionRequestManagerError> {
         if let PermissionReply::OnceWithInput { updated_input } = &reply {
             if include_following || !updated_input.is_object() {
                 return Err(PermissionRequestManagerError::InvalidReply(
@@ -603,9 +660,7 @@ impl PermissionRequestManager {
         }
         let _operation = self.operations.lock().await;
         let request = self
-            .pending
-            .get(request_id)
-            .map(|entry| entry.request.clone())
+            .pending_request_for_owner(request_id, owner)
             .ok_or_else(|| {
                 PermissionRequestManagerError::RequestNotFound(request_id.to_string())
             })?;
@@ -956,6 +1011,38 @@ mod tests {
                 reason: "session closed".to_string()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_pending_owner_can_resolve_a_scoped_request() {
+        let store = Arc::new(MemoryPermissionStore::default());
+        let manager = PermissionRequestManager::new(store.clone(), store, Arc::new(FixedClock));
+        let mut pending = manager
+            .register_batch_for_turn(vec![request()], "turn-1")
+            .await
+            .unwrap();
+        for (session, turn) in [("session-1", "turn-2"), ("session-2", "turn-1")] {
+            assert!(manager
+                .pending_request_for_turn(session, turn, "request-1")
+                .await
+                .is_none());
+            assert!(manager
+                .reply_for_turn(session, turn, "request-1", PermissionReply::Once)
+                .await
+                .is_err());
+        }
+        manager
+            .reply_for_turn("session-1", "turn-1", "request-1", PermissionReply::Once)
+            .await
+            .unwrap();
+        assert_eq!(
+            pending.pop().unwrap().wait().await,
+            PermissionWaitOutcome::Replied(PermissionReply::Once)
+        );
+        assert!(manager
+            .reply_for_turn("session-1", "turn-1", "request-1", PermissionReply::Once)
+            .await
+            .is_err());
     }
 
     #[tokio::test]

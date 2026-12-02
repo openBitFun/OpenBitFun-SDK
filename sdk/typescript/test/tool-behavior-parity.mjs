@@ -125,14 +125,64 @@ async function sendModelScenario(res, body, scenario, embedded, rounds, workspac
   res.end("data: [DONE]\n\n");
 }
 
+// The same candidates and response constraints drive both SDKs.
+const structuredCases = {
+  "json-valid": { replies: ["valid"], retries: 0, status: "completed" },
+  "json-syntax": { replies: ["syntax"], retries: 0, status: "failed" },
+  "json-schema": { replies: ["invalid"], retries: 0, status: "failed" },
+  "json-truncated": { replies: ["truncated"], retries: 1, status: "failed" },
+  "json-repair": { replies: ["tool", "invalid", "valid"], retries: 1, status: "completed" },
+  "json-exhaust": { replies: ["invalid", "syntax", "invalid"], retries: 2, status: "failed" },
+  "json-rogue-tool": { replies: ["tool", "invalid", "tool"], retries: 1, status: "failed" },
+  "json-cancel": { replies: ["invalid", "cancel"], retries: 1, status: "cancelled" },
+};
+function structuredReply(res, body, embedded, spec, calls) {
+  const correction = calls.includes("invalid") || calls.includes("syntax");
+  const next = spec.replies[calls.length];
+  assert.ok(next, "unexpected model request");
+  if (correction) {
+    assert.equal(body.tools?.length ?? 0, 0);
+    assert.ok(body.messages.some(m => JSON.stringify(m.content ?? "").includes("failed output validation")));
+    assert.ok(body.messages.some(m => m.role === "assistant" && /"line":0|bad JSON/.test(m.content)));
+  }
+  if (spec.replies[0] === "tool" && calls.length > 0)
+    assert.ok(body.messages.some(m => m.role === "tool" && m.tool_call_id === callId));
+  calls.push(next);
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  if (next === "cancel") {
+    sendChunk(res, { role: "assistant", content: "cancel-now" }, null);
+    return;
+  }
+  if (next === "tool") {
+    const name = embedded ? "record_ticket" : "ExecCommand";
+    const args = embedded ? { ticket } : { cmd: "node record-ticket.cjs " + callId + " " + ticket };
+    sendChunk(res, { tool_calls: [{ index: 0, id: correction ? "rogue" : callId, type: "function",
+      function: { name, arguments: JSON.stringify(args) } }] }, null);
+  } else {
+    const content = next === "syntax" ? "bad JSON" : JSON.stringify({ finding: { line: next === "invalid" ? 0 : 4 } });
+    sendChunk(res, { role: "assistant", content }, null);
+  }
+  const finish = { tool: "tool_calls", truncated: "length" }[next] ?? "stop";
+  sendChunk(res, {}, finish,
+    { prompt_tokens: 8, completion_tokens: 3, total_tokens: 11 });
+  res.end("data: [DONE]\n\n");
+}
+
 async function startModel(embedded, scenario, workspace) {
   const modelCalls = [];
-  let fixtureError;
+  let fixtureError, requestedSchema;
   const server = createServer(async (req, res) => {
     try {
       let wire = "";
       for await (const part of req) wire += part;
       const body = JSON.parse(wire);
+      if (structuredCases[scenario] && body.response_format?.type === "json_schema") {
+        const schema = body.response_format.json_schema.schema;
+        if (requestedSchema) assert.deepEqual(schema, requestedSchema);
+        requestedSchema = schema;
+        structuredReply(res, body, embedded, structuredCases[scenario], modelCalls);
+        return;
+      }
       let delta = { role: "assistant", content: finalText };
       let finish = "stop";
       if (body.tools?.some(t => t.function.name === "Read")) {
@@ -166,10 +216,10 @@ async function startModel(embedded, scenario, workspace) {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const url = "http://127.0.0.1:" + server.address().port + "/v1";
-  return { server, url, modelCalls, error: () => fixtureError };
+  return { server, url, modelCalls, schema: () => requestedSchema, error: () => fixtureError };
 }
 
-async function exercise(adapter, scenario) {
+async function exercise(adapter, scenario, reportSchema) {
   const cancel = scenario === "cancel";
   const root = await mkdtemp(join(tmpdir(), "sdk-behavior-"));
   const workspace = join(root, "workspace");
@@ -193,7 +243,7 @@ async function exercise(adapter, scenario) {
     setTimeout(() => process.exit(1), 15000).unref();
   `);
   const embedded = adapter === "embedded";
-  const { server, url, modelCalls, error: modelError } = await startModel(embedded, scenario, workspace);
+  const { server, url, modelCalls, schema: actualSchema, error: modelError } = await startModel(embedded, scenario, workspace);
   const model = { provider: "openai", model: "fixture", apiKey: "fixture", baseUrl: url };
   const user = join(root, "user");
   const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: data,
@@ -254,6 +304,43 @@ async function exercise(adapter, scenario) {
     await writeFile(join(workspace, "release-tool"), "");
   }
   try {
+    if (Object.hasOwn(structuredCases, scenario)) {
+      const spec = structuredCases[scenario];
+      await writeFile(join(workspace, "release-tool"), "");
+      let reply;
+      if (embedded) {
+        reply = await rust("typed-parity", { retries: spec.retries });
+      } else {
+        client = await product();
+        assert.deepEqual(await client.getStructuredOutputCapabilities(), { schemaValidation: true, outputCorrections: true });
+        const session = await client.sessions.create();
+        const query = await session.startTurn({ prompt, outputSchema: reportSchema, maxOutputRetries: spec.retries });
+        let approvals = 0;
+        for await (const item of query) {
+          if (item.type === "permission_request") {
+            approvals++;
+            await query.respondPermission(item.requestId, { decision: "allow_once" });
+          }
+          if (item.type === "assistant_text_delta" && item.text === "cancel-now") await query.cancel();
+        }
+        const result = await query.result();
+        reply = { status: result.status, line: result.structuredOutput?.finding?.line ?? null, approvals,
+          total: result.usage?.totalTokens, turn: result.turnId };
+        await client.close();
+      }
+      if (modelError()) throw modelError();
+      assert.deepEqual(modelCalls, spec.replies);
+      assert.equal(reply.status, spec.status, scenario + " " + JSON.stringify(reply));
+      assert.equal(reply.line, spec.status === "completed" ? 4 : null);
+      assert.equal(reply.approvals, Number(spec.replies[0] === "tool"));
+      assert.equal(reply.total, 11 * spec.replies.filter(r => r !== "cancel").length);
+      assert.equal(await readFile(ticketLog, "utf8"), reply.approvals ? ticketLine : "");
+      const directory = await sessionDirectory(data);
+      const turn = await json(join(directory, "turns", "turn-0000.json"));
+      assert.equal(turn.turnId, reply.turn);
+      assert.equal(turn.status, spec.status === "failed" ? "error" : spec.status);
+      return { status: reply.status, line: reply.line, approvals: reply.approvals, total: reply.total, schema: actualSchema() };
+    }
     if (modelScenarios.includes(scenario)) {
       const partial = scenario === "partial-stream";
       const ids = partial ? [] : scenario === "distinct-ids" ? [callId, "second-ticket"] : [callId];
@@ -419,9 +506,9 @@ async function exercise(adapter, scenario) {
   }
 }
 
-for (const scenario of ["cancel", "write-fault", ...modelScenarios]) {
+for (const scenario of ["cancel", "write-fault", ...modelScenarios, ...Object.keys(structuredCases)]) {
   const embedded = await exercise("embedded", scenario);
-  const product = await exercise("host", scenario);
+  const product = await exercise("host", scenario, embedded.schema);
   assert.deepEqual(product, embedded, scenario);
   console.log("SDK behavior parity (" + scenario + "): PASS");
 }

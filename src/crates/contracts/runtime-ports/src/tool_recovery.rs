@@ -34,6 +34,12 @@ pub struct NativeToolRecovery {
     #[serde(flatten)]
     pub round: ToolRecovery,
     pub execution_generation: u32,
+    /// Execution-owner facts for restoring the Host result projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+    #[cfg(feature = "agent-api")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_usage: Option<openbitfun_core_types::DialogTurnTokenUsageData>,
 }
 
 pub const NATIVE_TOOL_RECOVERY_KEY: &str = "sdk_native_tool_recovery";

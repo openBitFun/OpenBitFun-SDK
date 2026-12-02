@@ -1,5 +1,40 @@
 use serde::{Deserialize, Serialize};
 
+/// Provider-reported token usage attached to a dialog turn.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DialogTurnTokenUsageData {
+    /// Input/prompt tokens for the model request.
+    #[serde(alias = "input_tokens")]
+    pub input_tokens: u64,
+
+    /// Output/completion tokens, when the provider reports them.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "output_tokens"
+    )]
+    pub output_tokens: Option<u64>,
+
+    /// Provider-reported cache-hit input tokens, when available.
+    ///
+    /// This is optional because providers may omit cache telemetry and older
+    /// persisted turns predate this field.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "cached_tokens"
+    )]
+    pub cached_tokens: Option<u64>,
+
+    /// Total tokens reported by the provider for this request.
+    #[serde(alias = "total_tokens")]
+    pub total_tokens: u64,
+
+    /// Frontend event timestamp in milliseconds since epoch.
+    pub timestamp: u64,
+}
+
 pub const SESSION_USAGE_REPORT_SCHEMA_VERSION: u16 = 1;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

@@ -250,13 +250,21 @@ impl SessionLease {
     }
 }
 
+use openbitfun_agent_runtime::structured_output::OutputSchema;
+
+struct SubmittedQuery {
+    outcome: DialogSubmitOutcome,
+    output_schema: Option<OutputSchema>,
+    prior_usage: Option<TurnTokenUsage>,
+}
+
 struct QueryLease {
     query_id: String,
     session_id: String,
     turn_id: String,
     operation_id: String,
     event_budget: StdMutex<QueryEventBudget>,
-    structured_output_requested: bool,
+    output_schema: Option<OutputSchema>,
     usage: StdMutex<Option<TurnTokenUsage>>,
     terminal: AtomicBool,
     stop_forwarding: CancellationToken,
@@ -472,9 +480,30 @@ impl SdkHostConnection {
                     self.handle_query_start(request, Some(params)).await;
                 }
             }
-            crate::protocol::METHOD_RECOVERY_CAPABILITIES => {
+            crate::protocol::METHOD_OUTPUT_CAPABILITIES => {
                 if self
-                    .parse_params::<crate::protocol::RecoveryCapabilitiesParams>(
+                    .parse_params::<crate::protocol::CapabilityQueryParams>(
+                        &request,
+                        ErrorStage::Protocol,
+                    )
+                    .await
+                    .is_some()
+                {
+                    self.send_success(
+                        request.id,
+                        crate::protocol::StructuredOutputCapabilities {
+                            schema_validation: true,
+                            output_corrections: self.inner.runtime.supports_output_corrections(),
+                        },
+                    )
+                    .await;
+                }
+            }
+            crate::protocol::METHOD_RECOVERY_CAPABILITIES
+            | crate::protocol::METHOD_STRUCTURED_RECOVERY_CAPABILITIES
+            | crate::protocol::METHOD_EXTENDED_RECOVERY_CAPABILITIES => {
+                if self
+                    .parse_params::<crate::protocol::CapabilityQueryParams>(
                         &request,
                         ErrorStage::Protocol,
                     )
@@ -484,10 +513,15 @@ impl SdkHostConnection {
                     self.send_success(
                         request.id,
                         crate::protocol::RecoveryCapabilities {
-                            native_tool_batch_recovery: self
-                                .inner
-                                .runtime
-                                .supports_native_tool_batch_recovery(),
+                            native_tool_batch_recovery: match request.method.as_str() {
+                                crate::protocol::METHOD_STRUCTURED_RECOVERY_CAPABILITIES => {
+                                    self.inner.runtime.supports_structured_tool_recovery()
+                                }
+                                crate::protocol::METHOD_EXTENDED_RECOVERY_CAPABILITIES => {
+                                    self.inner.runtime.supports_extended_native_tool_recovery()
+                                }
+                                _ => self.inner.runtime.supports_native_tool_batch_recovery(),
+                            },
                         },
                     )
                     .await;
@@ -1209,7 +1243,7 @@ impl SdkHostConnection {
         &self,
         r: crate::protocol::NativeRecoveryParams,
         lease: &SessionLease,
-    ) -> Result<DialogSubmitOutcome, RuntimeError> {
+    ) -> Result<SubmittedQuery, RuntimeError> {
         let invalid = |msg| {
             RuntimeError::from(openbitfun_runtime_ports::PortError::new(
                 PortErrorKind::OutcomeUnknown,
@@ -1238,6 +1272,22 @@ impl SdkHostConnection {
         if status.round.reconciliation_required.is_some() {
             return Err(invalid("Native tool outcome requires reconciliation"));
         }
+        let output_schema = status
+            .output_schema
+            .as_ref()
+            .map(OutputSchema::compile)
+            .transpose()
+            .map_err(|e| PortError::new(PortErrorKind::OutcomeUnknown, e.to_string()))?;
+        let prior_usage = status.prior_usage.map(|usage| {
+            // Saturate if a 64-bit persisted counter exceeds this host's usize.
+            let tokens = |n| usize::try_from(n).unwrap_or(usize::MAX);
+            TurnTokenUsage {
+                input_tokens: tokens(usage.input_tokens),
+                output_tokens: usage.output_tokens.map(tokens),
+                total_tokens: tokens(usage.total_tokens),
+                cached_tokens: usage.cached_tokens.map(tokens),
+            }
+        });
         let result = self
             .inner
             .runtime
@@ -1251,9 +1301,13 @@ impl SdkHostConnection {
                 remote_ssh_host: lease.remote_ssh_host.clone(),
             })
             .await?;
-        Ok(DialogSubmitOutcome::Started {
-            session_id: result.session_id,
-            turn_id: result.turn_id,
+        Ok(SubmittedQuery {
+            outcome: DialogSubmitOutcome::Started {
+                session_id: result.session_id,
+                turn_id: result.turn_id,
+            },
+            output_schema,
+            prior_usage,
         })
     }
 
@@ -1273,6 +1327,7 @@ impl SdkHostConnection {
                 cwd: None,
                 model: None,
                 output_schema: None,
+                max_output_retries: None,
             }
         } else {
             let Some(params) = self
@@ -1314,6 +1369,43 @@ impl SdkHostConnection {
             .await;
             return;
         }
+        let retries = params.max_output_retries.unwrap_or_default();
+        if retries > 0 {
+            if params.output_schema.is_none() {
+                self.send_invalid_params(
+                    request.id,
+                    ErrorStage::Query,
+                    "maxOutputRetries requires outputSchema",
+                )
+                .await;
+                return;
+            }
+            if !self.inner.runtime.supports_output_corrections() {
+                self.send_error(
+                    request.id,
+                    ErrorCode::CapabilityUnavailable,
+                    ErrorStage::Query,
+                    false,
+                    None,
+                    "Runtime does not support structured output correction",
+                )
+                .await;
+                return;
+            }
+        }
+        let output_schema = match params
+            .output_schema
+            .as_ref()
+            .map(OutputSchema::compile)
+            .transpose()
+        {
+            Ok(schema) => schema,
+            Err(error) => {
+                self.send_invalid_params(request.id.clone(), ErrorStage::Query, &error.to_string())
+                    .await;
+                return;
+            }
+        };
         if params.session_id.is_some()
             && (params.session_name.is_some()
                 || params.agent.is_some()
@@ -1480,13 +1572,22 @@ impl SdkHostConnection {
             AUTO_APPROVE_ASK_CONTEXT_KEY.to_string(),
             serde_json::Value::Bool(false),
         );
+        if retries > 0 {
+            submission_metadata.insert(
+                openbitfun_runtime_ports::OUTPUT_RETRIES_CONTEXT_KEY.into(),
+                retries.into(),
+            );
+        }
         if params.output_schema.is_none() {
             submission_metadata.insert(
                 openbitfun_runtime_ports::CONTINUE_PARTIAL_TEXT_KEY.into(),
                 true.into(),
             );
         }
-        if session_lifetime == SessionLifetime::Durable && params.output_schema.is_none() {
+        if session_lifetime == SessionLifetime::Durable
+            && (params.output_schema.is_none()
+                || self.inner.runtime.supports_structured_tool_recovery())
+        {
             submission_metadata.insert(
                 openbitfun_runtime_ports::NATIVE_TOOL_RECOVERY_KEY.into(),
                 true.into(),
@@ -1521,6 +1622,11 @@ impl SdkHostConnection {
                     metadata: submission_metadata,
                 })
                 .await
+                .map(|outcome| SubmittedQuery {
+                    outcome,
+                    output_schema,
+                    prior_usage: None,
+                })
         };
         let submitted = match submission {
             Ok(outcome) => outcome,
@@ -1536,7 +1642,7 @@ impl SdkHostConnection {
                 return;
             }
         };
-        let (submitted_session_id, turn_id) = match submitted {
+        let (submitted_session_id, turn_id) = match submitted.outcome {
             DialogSubmitOutcome::Started {
                 session_id,
                 turn_id,
@@ -1554,8 +1660,8 @@ impl SdkHostConnection {
             turn_id: turn_id.clone(),
             operation_id: operation_id.clone(),
             event_budget: StdMutex::new(QueryEventBudget::default()),
-            structured_output_requested: params.output_schema.is_some(),
-            usage: StdMutex::new(None),
+            output_schema: submitted.output_schema,
+            usage: StdMutex::new(submitted.prior_usage),
             terminal: AtomicBool::new(false),
             stop_forwarding: CancellationToken::new(),
             emit_output,
@@ -1767,8 +1873,10 @@ impl SdkHostConnection {
                                     .lock()
                                     .expect("SDK Host Query event budget lock poisoned");
                                 let structured_attempt =
-                                    lease.structured_output_requested.then(|| {
-                                        match &envelope.event {
+                                    lease
+                                        .output_schema
+                                        .is_some()
+                                        .then(|| match &envelope.event {
                                             AgenticEvent::TextChunk {
                                                 round_id,
                                                 attempt_id,
@@ -1782,8 +1890,7 @@ impl SdkHostConnection {
                                             _ => unreachable!(
                                                 "assistant text projection requires TextChunk"
                                             ),
-                                        }
-                                    });
+                                        });
                                 !event_budget.observe(text, structured_attempt)
                             };
                             if output_exceeded {
@@ -2892,25 +2999,28 @@ impl SdkHostConnection {
                 "SDK Host Query output exceeded the protocol size limit",
             ));
         }
-        let structured =
-            if lease.structured_output_requested && status == QueryTerminalStatus::Completed {
-                match serde_json::from_str(&output_text) {
-                    Ok(value) => Some(value),
-                    Err(_) => {
-                        status = QueryTerminalStatus::Failed;
-                        error = Some(QueryResultError::new(
-                            ErrorCode::Internal,
-                            false,
-                            None,
-                            &lease.query_id,
-                            "Model returned invalid JSON for the requested output schema",
-                        ));
-                        None
-                    }
+        let structured = if let Some(schema) = lease
+            .output_schema
+            .as_ref()
+            .filter(|_| status == QueryTerminalStatus::Completed)
+        {
+            match schema.parse(&output_text) {
+                Ok(value) => Some(value),
+                Err(validation) => {
+                    status = QueryTerminalStatus::Failed;
+                    error = Some(QueryResultError::new(
+                        ErrorCode::Internal,
+                        false,
+                        None,
+                        &lease.query_id,
+                        validation.to_string(),
+                    ));
+                    None
                 }
-            } else {
-                None
-            };
+            }
+        } else {
+            None
+        };
         let usage = lease
             .usage
             .lock()
@@ -3212,12 +3322,7 @@ impl SdkHostConnection {
         }
     }
 
-    async fn send_invalid_params(
-        &self,
-        id: Option<RequestId>,
-        stage: ErrorStage,
-        message: &'static str,
-    ) {
+    async fn send_invalid_params(&self, id: Option<RequestId>, stage: ErrorStage, message: &str) {
         self.send_rpc_error(
             id,
             -32602,

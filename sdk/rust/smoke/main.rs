@@ -1,7 +1,10 @@
+mod turn_handle;
+mod typed_output;
+
 use anyhow::{ensure, Context, Result};
 use openbitfun_agent::{
     AIConfig, Agent, AgentBuilder, CancellationToken, ModelMessage, ModelProvider, ModelStream,
-    PermissionReply, PermissionRequestEvent, Tool, ToolDefinition, TurnOutcome, UnifiedResponse,
+    PermissionReply, Tool, ToolDefinition, ToolOutcome, TurnEvent, TurnOutcome, UnifiedResponse,
 };
 use std::{
     io::{Read, Write},
@@ -82,9 +85,26 @@ async fn main() -> Result<()> {
     let workspace = Path::new(field("workspace")?);
     let data = Path::new(field("data")?);
     let mode = field("mode")?;
+    if mode == "handle" {
+        timeout(
+            Duration::from_secs(25),
+            turn_handle::exercise(workspace, data),
+        )
+        .await??;
+        return Ok(());
+    }
     if mode == "injected" {
         let agent = AgentBuilder::from_provider(FixtureModel).open(workspace, data)?;
         let session = agent.create_session("model fixture").await?;
+        let unsupported = session
+            .run_typed::<String>("unsupported", CancellationToken::new())
+            .await;
+        ensure!(
+            matches!(unsupported.outcome, TurnOutcome::Failed(e) if matches!(
+                e.downcast_ref::<openbitfun_agent::StructuredOutputError>(),
+                Some(openbitfun_agent::StructuredOutputError::UnsupportedProvider)
+            ))
+        );
         ensure!(session.run("hello", CancellationToken::new()).await? == "injected reply");
         let failed = session.run_turn("fail", CancellationToken::new()).await;
         ensure!(
@@ -114,7 +134,7 @@ async fn main() -> Result<()> {
     }
     let crash_after_effect = request["cut"] == "after-effect";
     let wait_for_result_fault = mode == "custom-write-fault";
-    let agent = if mode.starts_with("custom-") {
+    let agent = if mode.starts_with("custom-") || mode.starts_with("typed-") {
         let tool = Tool::new(
             "record_ticket",
             "Record a ticket",
@@ -125,6 +145,7 @@ async fn main() -> Result<()> {
                     .open(ctx.workspace.join("ticket-log"))?;
                 writeln!(log, "{} {}", ctx.tool_call_id, args.ticket)?;
                 log.sync_all()?;
+                ctx.report_progress("ticket stored");
                 if wait_for_result_fault {
                     timeout(Duration::from_secs(15), async {
                         while !ctx.workspace.join("release-tool").exists() {
@@ -169,10 +190,15 @@ async fn main() -> Result<()> {
     if request["cut"].is_string() {
         std::fs::write(workspace.join("crash-session"), session.id())?;
     }
+    if mode.starts_with("typed-") {
+        return timeout(
+            Duration::from_secs(25),
+            typed_output::exercise(&session, workspace, &request),
+        )
+        .await?;
+    }
     let cut = request["cut"].as_str();
     let cancel = CancellationToken::new();
-    let mut permissions = agent.subscribe_permissions();
-    let mut events = session.subscribe_events();
     let recovery = session.tool_recovery().await?;
     if mode == "custom-inspect" {
         ensure!(recovery.is_none(), "settled turn still requires recovery");
@@ -187,6 +213,7 @@ async fn main() -> Result<()> {
     if mode == "custom-recover" {
         let status = recovery.as_ref().context("missing interrupted batch")?;
         ensure!(status.session_id == session.id());
+        typed_output::check_text_recovery(&session, &status.turn_id).await?;
         ensure!(matches!(
             session.run_turn("new turn", cancel.clone()).await.outcome,
             TurnOutcome::Failed(_)
@@ -207,11 +234,17 @@ async fn main() -> Result<()> {
                 call.tool_call_id == expected_call && call.arguments["ticket"] == request["ticket"]
             );
             ensure!(status.awaiting_approval.is_empty());
+            let mut interrupted = session
+                .start_tool_recovery(&status.turn_id, cancel.clone())
+                .await;
+            ensure!(
+                matches!(interrupted.next_event().await, Some(TurnEvent::ToolFinished {
+                call, outcome: ToolOutcome::OutcomeUnknown
+            }) if call.tool_call_id == expected_call)
+            );
+            ensure!(interrupted.next_event().await.is_none());
             ensure!(matches!(
-                session
-                    .recover_tool_turn(&status.turn_id, cancel.clone())
-                    .await
-                    .outcome,
+                interrupted.wait().await.outcome,
                 TurnOutcome::OutcomeUnknown(_)
             ));
             let ticket = field("ticket")?;
@@ -241,73 +274,102 @@ async fn main() -> Result<()> {
     } else {
         ensure!(recovery.is_none());
     }
-    let run = async {
-        match &recovery {
-            Some(status) => {
-                session
-                    .recover_tool_turn(&status.turn_id, cancel.clone())
-                    .await
-            }
-            None => {
-                session
-                    .run_turn(request["prompt"].as_str().unwrap_or(mode), cancel.clone())
-                    .await
-            }
+    let mut handle = match &recovery {
+        Some(status) => {
+            session
+                .start_tool_recovery(&status.turn_id, cancel.clone())
+                .await
+        }
+        None => {
+            session
+                .start_turn(request["prompt"].as_str().unwrap_or(mode), cancel.clone())
+                .await
         }
     };
-    tokio::pin!(run);
+    let turn_id = handle.id().to_owned();
+    ensure!(handle.session_id() == session.id());
     let request_ticket = &request["ticket"];
     let mut visible = String::new();
-    let observe_text = |event: serde_json::Value, visible: &mut String| -> Result<()> {
-        if event["type"] == "TextChunk" {
-            visible.push_str(event["text"].as_str().context("missing text chunk")?);
-            if request["prefix"].as_str() == Some(visible.as_str()) {
-                std::fs::write(workspace.join("prefix-received"), "")?;
-            }
-        }
-        Ok(())
-    };
     let mut approvals = Vec::new();
     let mut asked = 0;
     let mut approval_id = None;
+    let mut trace = Vec::new();
     let answer = timeout(Duration::from_secs(25), async {
-        loop {
-            tokio::select! {
-                result = &mut run => break Ok::<_, anyhow::Error>(result),
-                event = events.recv(), if mode == "custom-observe" => {
-                    observe_text(serde_json::to_value(event?.event)?, &mut visible)?;
-                }
-                event = permissions.recv() => {
-                    if let PermissionRequestEvent::Asked { request } = event? {
-                        ensure!(
-                            request.session_id == session.id() && (request.tool_call_id.as_deref() == Some(expected_call) || ((cut == Some("prefix") || mode == "custom-observe") && request.tool_call_id.as_deref() == Some("second-ticket"))),
-                            "incorrect approval correlation"
-                        );
-                        if mode.starts_with("custom-") {
-                            ensure!(request.source.identity == "record_ticket");
-                            ensure!(&request.display_metadata["arguments"]["ticket"] == request_ticket);
-                        }
-                        approvals.push(request.tool_call_id.clone());
-                        asked += 1;
-                        approval_id = Some(request.request_id.clone());
-                        if cut == Some("awaiting") || (cut == Some("prefix") && asked == 2) { std::process::exit(86); }
-                        if mode.ends_with("cancel") {
-                            cancel.cancel();
-                        } else {
-                            let reply = if mode.ends_with("reject") {
-                                PermissionReply::Reject { feedback: None }
-                            } else {
-                                PermissionReply::Once
-                            };
-                            agent.reply(&request.request_id, reply).await?;
-                            if cut == Some("approved") { std::process::exit(86); }
+        while let Some(event) = handle.next_event().await {
+            match event {
+                TurnEvent::TextDelta { text, .. } => {
+                    trace.push("text");
+                    if mode == "custom-observe" {
+                        visible.push_str(&text);
+                        if request["prefix"].as_str() == Some(&visible) {
+                            std::fs::write(workspace.join("prefix-received"), "")?;
                         }
                     }
                 }
+                TurnEvent::ThinkingDelta { .. } => trace.push("thinking"),
+                TurnEvent::ThinkingEnded { .. } => trace.push("thinking-end"),
+                TurnEvent::ToolCallDetected { .. } => trace.push("detected"),
+                TurnEvent::ToolArgumentsDelta { .. } => trace.push("arguments"),
+                TurnEvent::ToolStarted { .. } => trace.push("started"),
+                TurnEvent::ToolProgress { message, .. } => {
+                    ensure!(message == "ticket stored");
+                    trace.push("progress");
+                }
+                TurnEvent::ToolFinished { outcome, .. } => trace.push(match outcome {
+                    ToolOutcome::Completed => "completed",
+                    ToolOutcome::Failed => "failed",
+                    ToolOutcome::Rejected => "rejected",
+                    ToolOutcome::Cancelled => "cancelled",
+                    ToolOutcome::Skipped => "skipped",
+                    ToolOutcome::OutcomeUnknown => "unknown",
+                    ToolOutcome::Recorded { .. } => "recorded",
+                    _ => anyhow::bail!("unexpected tool outcome"),
+                }),
+                TurnEvent::PermissionResolved { .. } => trace.push("resolved"),
+                TurnEvent::PermissionRequested(permission) => {
+                    trace.push("asked");
+                    ensure!(
+                        permission.session_id == session.id()
+                            && (permission.tool_call_id.as_deref() == Some(expected_call)
+                                || ((cut == Some("prefix") || mode == "custom-observe")
+                                    && permission.tool_call_id.as_deref()
+                                        == Some("second-ticket"))),
+                        "incorrect approval correlation"
+                    );
+                    if mode.starts_with("custom-") {
+                        ensure!(permission.source.identity == "record_ticket");
+                        ensure!(
+                            &permission.display_metadata["arguments"]["ticket"] == request_ticket
+                        );
+                    }
+                    approvals.push(permission.tool_call_id.clone());
+                    asked += 1;
+                    approval_id = Some(permission.request_id.clone());
+                    if cut == Some("awaiting") || (cut == Some("prefix") && asked == 2) {
+                        std::process::exit(86);
+                    }
+                    if mode.ends_with("cancel") {
+                        handle.cancel();
+                    } else {
+                        let reply = if mode.ends_with("reject") {
+                            PermissionReply::Reject { feedback: None }
+                        } else {
+                            PermissionReply::Once
+                        };
+                        handle.reply(&permission.request_id, reply).await?;
+                        if cut == Some("approved") {
+                            std::process::exit(86);
+                        }
+                    }
+                }
+                TurnEvent::Lagged { .. } => anyhow::bail!("unexpected fixture lag"),
+                _ => {}
             }
         }
-    }).await??;
-    ensure!(answer.session_id == session.id() && !answer.turn_id.is_empty());
+        Ok::<_, anyhow::Error>(handle.wait().await)
+    })
+    .await??;
+    ensure!(answer.session_id == session.id() && answer.turn_id == turn_id);
     if let Some(status) = &recovery {
         ensure!(status.turn_id == answer.turn_id && session.tool_recovery().await?.is_none());
     }
@@ -317,26 +379,15 @@ async fn main() -> Result<()> {
         TurnOutcome::OutcomeUnknown(_) if wait_for_result_fault => ("unknown", String::new()),
         other => anyhow::bail!("unexpected turn outcome: {other:?}"),
     };
-    if mode == "custom-observe" {
-        timeout(Duration::from_secs(2), async {
-            while !visible.ends_with(&text) {
-                observe_text(
-                    serde_json::to_value(events.recv().await?.event)?,
-                    &mut visible,
-                )?;
-            }
-            Ok::<_, anyhow::Error>(())
-        })
-        .await??;
-    } else {
-        timeout(Duration::from_secs(2), events.recv()).await??;
+    if wait_for_result_fault {
+        ensure!(trace.contains(&"unknown") && !trace.contains(&"completed"));
     }
     if let Some(answer) = request["expected_answer"].as_str() {
         ensure!(asked == 1 && text == answer);
     }
     println!(
         "{}",
-        serde_json::json!({"session":session.id(),"answer":text,"asked":asked,"usage":answer.usage,"turn":answer.turn_id,"outcome":outcome,"approval":approval_id,"approvals":approvals,"visible":visible,"total":answer.usage.as_ref().map(|u|u.total_tokens)})
+        serde_json::json!({"session":session.id(),"answer":text,"asked":asked,"usage":answer.usage,"turn":answer.turn_id,"outcome":outcome,"approval":approval_id,"approvals":approvals,"visible":visible,"trace":trace,"total":answer.usage.as_ref().map(|u|u.total_tokens)})
     );
     Ok(())
 }

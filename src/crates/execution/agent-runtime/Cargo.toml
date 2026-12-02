@@ -17,6 +17,7 @@ path = "examples/sdk_minimal.rs"
 required-features = ["agent-runtime"]
 
 [features]
+structured-output = ["dep:jsonschema", "dep:serde_json", "dep:thiserror"]
 default = []
 account-routing = ["dep:openbitfun-core-types"]
 definition-contracts = [
@@ -74,6 +75,7 @@ agent-runtime = [
 ]
 
 [dependencies]
+jsonschema = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 openbitfun-agent-stream = { version = "2.0.0", path = "../agent-stream", optional = true }
 openbitfun-agent-tools = { version = "2.0.0", path = "../tool-contracts", optional = true }

@@ -73,7 +73,8 @@ tokio = { version = "1", features = ["rt", "macros", "time"] }
 '''.replace('DEPENDENCY', dependency))
 shutil.copyfile(sdk / "Cargo.lock", app / "Cargo.lock")
 smoke = Path(__file__).resolve().parent / "smoke"
-shutil.copyfile(smoke / "main.rs", app / "src/main.rs")
+for source in ("main.rs", "turn_handle.rs", "typed_output.rs"):
+    shutil.copyfile(smoke / source, app / "src" / source)
 shutil.copyfile(smoke / "run.mjs", app / "run.mjs")
 env = os.environ.copy()
 env["CARGO_TARGET_DIR"] = str(directory / "target")

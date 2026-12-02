@@ -26,19 +26,106 @@ transitive dependencies grants no API stability commitment to their policies.
 
 ### Turn control and structured results
 
-Use `run_turn` and a cancellation token for the current embedded API. Session
-events and the Agent permission mailbox have separate lifetimes. A per-turn
-control handle can be added once it can expose the turn ID before the first
-event, route approvals correctly across concurrent sessions, and preserve
-durable settlement when the caller drops it. Those are the acceptance cases
-for adding that handle.
+Use `session.start_turn(prompt, token).await` for an interactive turn. The
+returned `TurnHandle` has its session and turn IDs before the first event is
+consumed. Turns on the same session execute serially. A handle can refer to
+a turn still waiting for admission. Cancelling it there can return
+`TurnOutcome::Cancelled` before a turn record is created.
 
-Rust typed tool arguments and return values are available today. Typed
-**model output** requires a schema in the model request and validation before
-the Turn is persisted as completed. The embedded `ModelProvider::stream`
-currently accepts messages and tools. Keep model output text-based until the
-provider contract and the stored result cover both valid output and schema
-failure. The product TypeScript Host already accepts `outputSchema`.
+```rust
+use openbitfun_agent::TurnEvent;
+
+let mut turn = session.start_turn(prompt, cancel).await;
+while let Some(event) = turn.next_event().await {
+    match event {
+        TurnEvent::TextDelta { text, .. } => ui.append_answer(&text),
+        TurnEvent::ThinkingDelta { kind, text, .. } => ui.append_thinking(kind, &text),
+        TurnEvent::PermissionRequested(_) | TurnEvent::Lagged { .. } => {
+            // Buffered notifications may refer to requests already answered.
+            for request in turn.pending_permissions().await {
+                let decision = ui.ask(&request).await?;
+                turn.reply(&request.request_id, decision).await?;
+            }
+        }
+        _ => {}
+    }
+}
+let result = turn.wait().await;
+```
+
+The event stream orders model output, tool activity and permission decisions
+within this execution. Thinking deltas and end markers retain the provider's
+optional reasoning kind (summary, reasoning, or unspecified). Model events
+carry their round and attempt. Tool argument chunks are display data: append
+deltas and replace the buffer on `is_snapshot`. Use the registered permission
+request to review the actual validated invocation.
+
+`ToolStarted` follows the durable dispatch marker. Application callbacks can
+call `ToolContext::report_progress(message)`. `ToolFinished` reports completion,
+failure, rejection, cancellation, a skipped call, an unknown outcome, or a previously recorded
+result. Recovery uses `session.start_tool_recovery(turn_id, token).await` with
+the original turn ID and a fresh event stream. Reusing a recorded result emits
+no new start. Verify an unknown external effect before reconciling it.
+
+A bounded receiver reports missed events with `Lagged`. After refreshing
+pending approvals, buffered request notifications may already be stale. If an
+application also runs an Agent-wide handler, only the first valid reply wins.
+The stream drains and closes on worker exit. `wait()` yields the authoritative
+turn result even if the caller missed events. Directly waiting on a turn that
+may need permission requires a separate approval handler.
+
+`cancel()` requests cancellation. Dropping the handle or its pending `wait()`
+does the same. The worker retains the session writer while cleaning up and
+checkpointing. For callers that only need the result, `run`, `run_turn`, and
+`recover_tool_turn` use the same worker without allocating an event receiver.
+
+### Request a typed final answer
+
+Choose the output type for each turn. Derive `schemars::JsonSchema` and
+`serde::Deserialize` on the result type and its nested types.
+
+```rust
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReviewReport {
+    summary: String,
+    findings: Vec<String>,
+}
+
+let result = session.run_typed::<ReviewReport>("Summarize your review", cancel).await;
+if let TurnOutcome::Completed(report) = result.outcome {
+    println!("{} ({} findings)", report.summary, report.findings.len());
+}
+```
+
+Use `start_typed_turn::<ReviewReport>(prompt, cancel)` to stream text, reasoning,
+tool and approval events while the turn runs. Answer pending approvals as for
+`start_turn`. Its `TurnHandle<ReviewReport>::wait()` yields the authoritative
+result even if the receiver lags. Each model round receives the output schema. Ordinary rounds retain their available tools. Validation uses the final answer from a complete round.
+The next ordinary turn requests plain text.
+
+Before admission the SDK compiles the schema with external retrieval disabled.
+Local definitions and references are supported. Custom model transports opt in
+by returning a `StructuredOutputProvider` from
+`ModelProvider::structured_output_with_tools()`. Built-in transports that carry
+schemas forward them through the request context. The upstream model must
+accept the schema together with tools. For example, strict endpoints may
+require closed objects and required properties. The SDK propagates endpoint
+errors.
+
+The SDK checks JSON syntax, JSON Schema constraints, and Serde decoding before
+persisting a successful turn. By default an invalid answer settles as a failed turn and retains reported usage. Match `error.downcast_ref::<StructuredOutputError>()`
+inside `TurnOutcome::Failed(error)` for schema compilation, unsupported
+transport, recovery mismatch, interrupted stream, JSON, schema validation or
+deserialization errors. A failed persistence operation can still yield
+`OutcomeUnknown`. To allow correction, pass `TypedTurnOptions { max_output_retries: 1 }` as the
+third argument to `run_typed_with_options::<T>` or
+`start_typed_turn_with_options::<T>`. The default is zero. Each correction
+receives the preceding answer, validation error, and existing history in the
+same turn. It advertises zero tools and rejects unsolicited calls before
+dispatch. Reported usage accumulates across attempts. An interrupted stream,
+cancellation or storage error ends the turn. Typed tool recovery restores the
+original budget from the batch journal (older journals default to zero).
 
 ## Build the independent consumer
 
@@ -108,6 +195,8 @@ After an embedded process exits, reopen the session with the original model and 
 
 Drive `session.recover_tool_turn(&recovery.turn_id, token)` alongside the permission handler as for a new turn. It returns the original turn ID, checkpointed usage plus newly reported usage, and a typed outcome. An outstanding ambiguous call returns `TurnOutcome::OutcomeUnknown` before any callback or model request. Repeating a matching reconciliation while the round is pending is safe. Starting a fresh turn is blocked until settlement.
 
+For a typed turn, use `session.start_typed_tool_recovery::<ReviewReport>(&recovery.turn_id, token).await`, answer any pending approvals, then call `wait()`. The SDK compares the generated schema with the original JSON Schema stored in the tool journal before continuing the batch. A different schema or a text recovery request returns `StructuredOutputError::RecoveryMismatch` and leaves the batch pending. Applications reopening a session must supply a type with the same schema and compatible deserialization behavior. Text batches retain their original journal format. Typed batches require a reader that understands journal version 2.
+
 The SDK records dispatch before entering the callback, so an interruption in that small interval also requires reconciliation. Store the invocation identity with each external write, or pass it as the external system’s idempotency key. The originating application owns that lookup. This recovery path covers process exit during a checkpointed tool batch. Missing, inconsistent, or incompatible evidence produces a restore error. Use a product Host with the embedded recovery guard when sharing a data root. It defers opening the session until the originating application settles the turn.
 
 ## Check compatibility with the product SDK Host
@@ -127,3 +216,5 @@ The crash fixtures reopen interrupted embedded sessions in a separate process, c
 The parity test runs the same scripted model against independent Rust consumer and product Host processes. It cancels a pending approval, then exercises a separate turn where the ticket write succeeds and the tool result cannot be saved. It checks the SDK outcome, persisted turn, model requests, and external ticket count before and after reopening.
 
 The same parity test drops an SSE connection after the caller observes a text prefix. Both SDKs continue from that prefix and preserve it in the reopened transcript. Within one model round, a repeated tool-call ID yields one execution. Two distinct IDs with identical arguments yield two executions. The test checks provider-reported usage across both model requests.
+
+Structured-output parity cases send the same JSON Schema and model responses to both SDKs. They check durable outcomes, usage, bounded correction, cancellation and truncation, and verify that a correction cannot repeat a tool side effect.

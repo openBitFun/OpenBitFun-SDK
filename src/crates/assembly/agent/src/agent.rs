@@ -1,9 +1,12 @@
 use crate::{
+    embedding::TurnModel,
     permissions,
     recovery::{BatchJournal, InterruptedCall, RoundRecord, ToolRecovery},
     storage::Records,
+    structured_output::{OutputContract, StructuredOutputError},
     tool_batch::{read_definition, ToolBatch},
-    ModelProvider, Tool, TurnTokenUsage,
+    turn_handle::{TurnOutput, TurnPublisher},
+    ModelProvider, Tool, TurnHandle, TurnTokenUsage,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use openbitfun_agent_runtime::{
@@ -61,7 +64,6 @@ struct AgentInner {
     model: Box<dyn ModelProvider>,
     instructions: Option<String>,
     tools: BTreeMap<String, Tool>,
-    stream: StreamProcessor,
     events: Arc<EventQueue>,
     reader: openbitfun_services_core::workspace_reader::WorkspaceReader,
     permissions: Arc<PermissionRequestManager>,
@@ -122,7 +124,6 @@ impl AgentBuilder {
             model: self.model,
             tools: self.tools,
             instructions: self.instructions,
-            stream: StreamProcessor::new(events.clone()),
             events,
             reader,
             permissions: permissions::request_manager(data_root.join("permissions")),
@@ -130,6 +131,17 @@ impl AgentBuilder {
             residents: Arc::new(SessionResidency::new(tokio::sync::Semaphore::MAX_PERMITS)),
         })))
     }
+}
+
+pub(crate) fn validate_reply(reply: &PermissionReply) -> Result<()> {
+    ensure!(
+        matches!(
+            reply,
+            PermissionReply::Once | PermissionReply::Reject { .. }
+        ),
+        "local tools support one-time approval or rejection"
+    );
+    Ok(())
 }
 
 impl Agent {
@@ -142,13 +154,7 @@ impl Agent {
     }
 
     pub async fn reply(&self, request_id: &str, reply: PermissionReply) -> Result<()> {
-        ensure!(
-            matches!(
-                reply,
-                PermissionReply::Once | PermissionReply::Reject { .. }
-            ),
-            "local tools support one-time approval or rejection"
-        );
+        validate_reply(&reply)?;
         self.0
             .permissions
             .reply(request_id, reply, PermissionReplySource::User)
@@ -190,21 +196,27 @@ impl Agent {
 /// Durable settlement of one local turn. Usage sums the rounds reporting usage.
 #[derive(Debug)]
 #[non_exhaustive]
-pub struct TurnResult {
+pub struct TurnResult<T = String> {
     pub session_id: String,
     pub turn_id: String,
     pub usage: Option<TurnTokenUsage>,
-    pub outcome: TurnOutcome,
+    pub outcome: TurnOutcome<T>,
 }
 
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum TurnOutcome {
-    Completed(String),
+pub enum TurnOutcome<T = String> {
+    Completed(T),
     Cancelled,
     Failed(anyhow::Error),
     /// The host could not establish the durable outcome. Reconcile before retrying.
     OutcomeUnknown(anyhow::Error),
+}
+
+/// Additional model requests allowed for correcting an invalid final answer.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TypedTurnOptions {
+    pub max_output_retries: u32,
 }
 
 pub struct Session {
@@ -256,7 +268,16 @@ impl Session {
     /// Continue the original turn. Unstarted calls return through one-time approval;
     /// an ambiguous invocation stays blocked until its result has been reconciled.
     pub async fn recover_tool_turn(&self, turn_id: &str, cancel: CancellationToken) -> TurnResult {
-        self.drive(turn_id.to_owned(), None, cancel).await
+        self.spawn_turn(
+            turn_id.to_owned(),
+            None,
+            cancel,
+            false,
+            OutputContract::text,
+            0,
+        )
+        .wait()
+        .await
     }
 
     /// Dropping this future cancels the turn. The task retains the session's
@@ -279,21 +300,154 @@ impl Session {
         prompt: impl Into<String>,
         cancel: CancellationToken,
     ) -> TurnResult {
-        self.drive(Uuid::new_v4().to_string(), Some(prompt.into()), cancel)
+        self.spawn_turn(
+            Uuid::new_v4().to_string(),
+            Some(prompt.into()),
+            cancel,
+            false,
+            OutputContract::text,
+            0,
+        )
+        .wait()
+        .await
+    }
+
+    /// Start observing before the first model request or approval. Admission may still be pending.
+    pub async fn start_turn(
+        &self,
+        prompt: impl Into<String>,
+        cancel: CancellationToken,
+    ) -> TurnHandle {
+        self.spawn_turn(
+            Uuid::new_v4().to_string(),
+            Some(prompt.into()),
+            cancel,
+            true,
+            OutputContract::text,
+            0,
+        )
+    }
+
+    /// Observe recovery of an existing turn, with a fresh stream and permission scope.
+    pub async fn start_tool_recovery(
+        &self,
+        turn_id: &str,
+        cancel: CancellationToken,
+    ) -> TurnHandle {
+        self.spawn_turn(
+            turn_id.to_owned(),
+            None,
+            cancel,
+            true,
+            OutputContract::text,
+            0,
+        )
+    }
+
+    /// Run with a per-turn output contract. Only a validated, durably settled answer completes.
+    pub async fn run_typed<T>(
+        &self,
+        prompt: impl Into<String>,
+        cancel: CancellationToken,
+    ) -> TurnResult<T>
+    where
+        T: schemars::JsonSchema + serde::de::DeserializeOwned + Send + 'static,
+    {
+        self.run_typed_with_options(prompt, cancel, TypedTurnOptions::default())
             .await
     }
 
-    async fn drive(
+    /// Configure the correction budget for this turn.
+    pub async fn run_typed_with_options<T>(
+        &self,
+        prompt: impl Into<String>,
+        cancel: CancellationToken,
+        options: TypedTurnOptions,
+    ) -> TurnResult<T>
+    where
+        T: schemars::JsonSchema + serde::de::DeserializeOwned + Send + 'static,
+    {
+        self.spawn_turn(
+            Uuid::new_v4().to_string(),
+            Some(prompt.into()),
+            cancel,
+            false,
+            OutputContract::typed,
+            options.max_output_retries,
+        )
+        .wait()
+        .await
+    }
+
+    /// Observe, approve and cancel a turn whose final answer must deserialize as T.
+    pub async fn start_typed_turn<T>(
+        &self,
+        prompt: impl Into<String>,
+        cancel: CancellationToken,
+    ) -> TurnHandle<T>
+    where
+        T: schemars::JsonSchema + serde::de::DeserializeOwned + Send + 'static,
+    {
+        self.start_typed_turn_with_options(prompt, cancel, TypedTurnOptions::default())
+            .await
+    }
+
+    /// Configure the correction budget for this turn.
+    pub async fn start_typed_turn_with_options<T>(
+        &self,
+        prompt: impl Into<String>,
+        cancel: CancellationToken,
+        options: TypedTurnOptions,
+    ) -> TurnHandle<T>
+    where
+        T: schemars::JsonSchema + serde::de::DeserializeOwned + Send + 'static,
+    {
+        self.spawn_turn(
+            Uuid::new_v4().to_string(),
+            Some(prompt.into()),
+            cancel,
+            true,
+            OutputContract::typed,
+            options.max_output_retries,
+        )
+    }
+
+    /// Resume an interrupted tool batch with its original output schema.
+    pub async fn start_typed_tool_recovery<T>(
+        &self,
+        turn_id: &str,
+        cancel: CancellationToken,
+    ) -> TurnHandle<T>
+    where
+        T: schemars::JsonSchema + serde::de::DeserializeOwned + Send + 'static,
+    {
+        self.spawn_turn(
+            turn_id.to_owned(),
+            None,
+            cancel,
+            true,
+            OutputContract::typed,
+            0,
+        )
+    }
+
+    fn spawn_turn<T: Send + 'static>(
         &self,
         turn_id: String,
         prompt: Option<String>,
         cancel: CancellationToken,
-    ) -> TurnResult {
+        observe: bool,
+        contract: fn() -> Result<OutputContract<T>>,
+        mut max_output_retries: u32,
+    ) -> TurnHandle<T> {
         let providers = self.agent.0.clone();
         let records = self.records.clone();
         let id = self.id.clone();
         let token = cancel.child_token();
-        let _on_drop = token.clone().drop_guard();
+        let handle_token = token.clone();
+        let (observer, receiver) = observe.then(TurnPublisher::channel).unzip();
+        let publisher = observer.as_ref().map(Arc::downgrade).unwrap_or_default();
+        let output = TurnOutput::new(providers.events.clone(), observer);
         let worker_id = turn_id.clone();
         let task = tokio::spawn(async move {
             let turn_id = worker_id;
@@ -307,6 +461,8 @@ impl Session {
                 !records.write_failed,
                 "session checkpoint failed; reopen the session before continuing"
             );
+            let contract = contract()?;
+            let model = TurnModel::select(providers.model.as_ref(), contract.schema.as_ref())?;
             let (mut turn, pending) = if let Some(prompt) = prompt {
                 ensure!(
                     records
@@ -341,12 +497,27 @@ impl Session {
                     .ok_or_else(|| anyhow!("no interrupted tool batch"))?;
                 ensure!(record.turn_id == turn_id, "stale tool recovery turn");
                 ensure!(
+                    record.output_schema() == contract.schema.as_ref(),
+                    StructuredOutputError::RecoveryMismatch
+                );
+                ensure!(
                     records.metadata.model_name == providers.model.model_id(),
                     "restore the original model before resuming"
                 );
                 usage = record.usage.clone();
+                max_output_retries = record.max_output_retries;
                 let status = record.status();
                 if let Some(call) = status.reconciliation_required {
+                    if let Some(observer) = &output.observer {
+                        observer.finish(
+                            crate::ToolInvocation {
+                                round_id: call.round_id.clone(),
+                                tool_call_id: call.tool_call_id.clone(),
+                                tool_name: call.tool_name.clone(),
+                            },
+                            crate::ToolOutcome::OutcomeUnknown,
+                        );
+                    }
                     return Ok((
                         TurnOutcome::OutcomeUnknown(anyhow!(
                             "tool {} ({}) requires reconciliation",
@@ -379,12 +550,26 @@ impl Session {
                 ),
             );
             let result = providers
-                .execute_turn(&mut records, &turn, &token, &mut usage, pending)
-                .await;
+                .execute_turn(
+                    &mut records,
+                    &turn,
+                    &token,
+                    &mut usage,
+                    pending,
+                    &output,
+                    model,
+                    &contract,
+                    max_output_retries,
+                )
+                .await
+                .and_then(|value| {
+                    ensure!(!token.is_cancelled(), "turn cancelled");
+                    Ok(value)
+                });
             let mut outcome = match result {
-                Ok(text) => {
+                Ok(value) => {
                     turn.mark_completed();
-                    TurnOutcome::Completed(text)
+                    TurnOutcome::Completed(value)
                 }
                 Err(error) => {
                     if !records.write_failed {
@@ -415,35 +600,37 @@ impl Session {
             admission.disarm();
             Ok((outcome, usage))
         });
-        let (outcome, usage) = match task.await {
-            Ok(Ok(settled)) => settled,
-            Ok(Err(error)) => (TurnOutcome::Failed(error), None),
-            Err(error) => (TurnOutcome::OutcomeUnknown(error.into()), None),
-        };
-        TurnResult {
+        TurnHandle {
+            id: turn_id,
             session_id: self.id.clone(),
-            turn_id,
-            usage,
-            outcome,
+            task,
+            cancel: handle_token,
+            receiver,
+            publisher,
+            permissions: self.agent.0.permissions.clone(),
         }
     }
 }
 
 impl AgentInner {
-    async fn execute_turn(
+    async fn execute_turn<T>(
         &self,
         records: &mut Records,
         turn: &DialogTurnData,
         token: &CancellationToken,
         usage: &mut Option<TurnTokenUsage>,
         pending: Option<RoundRecord>,
-    ) -> Result<String> {
+        output: &TurnOutput,
+        model: TurnModel<'_>,
+        contract: &OutputContract<T>,
+        mut retries: u32,
+    ) -> Result<T> {
         if let Some(record) = pending {
             let saved = record.checkpointed_results(&records.messages)?;
             let calls = record.calls.clone();
             let round_id = record.round_id.clone();
             let journal = BatchJournal::new(records.journal_path(), record);
-            let batch = self.tool_batch(&calls, &journal, turn, &round_id, token);
+            let batch = self.tool_batch(&calls, &journal, turn, &round_id, token, output);
             let result = batch.execute().await;
             if journal.unsettled().await {
                 records.write_failed = true;
@@ -453,7 +640,8 @@ impl AgentInner {
         }
         records.checkpoint(turn).await?;
         let mut lifecycle = TurnExecution::new(0, 0);
-        let mut final_text = String::new();
+        let mut answer = None;
+        let mut correcting = false;
         openbitfun_agent_runtime::drive_turn_rounds!(
             lifecycle,
             || if token.is_cancelled() {
@@ -463,10 +651,38 @@ impl AgentInner {
             },
             |_round_index| {
                 let (boundary, text) = self
-                    .execute_round(records, turn, token, &mut lifecycle, usage)
+                    .execute_round(
+                        records,
+                        turn,
+                        token,
+                        &mut lifecycle,
+                        usage,
+                        output,
+                        model,
+                        correcting,
+                        retries,
+                    )
                     .await?;
-                final_text = text;
-                boundary
+                if matches!(boundary, TurnBoundary::Finish(None)) {
+                    match (contract.finish)(text) {
+                        Ok(value) => {
+                            answer = Some(value);
+                            boundary
+                        }
+                        Err(error) => {
+                            let feedback = error
+                                .downcast_ref::<StructuredOutputError>()
+                                .and_then(|error| error.correction(&mut retries));
+                            let Some(feedback) = feedback else {
+                                return Err(error);
+                            };
+                            correcting = true;
+                            TurnBoundary::OutputCorrection(feedback)
+                        }
+                    }
+                } else {
+                    boundary
+                }
             },
             |kind, text| {
                 records.messages.push(
@@ -481,7 +697,7 @@ impl AgentInner {
         if let Some(reason) = reason {
             bail!("turn ended: {reason}")
         }
-        Ok(final_text)
+        answer.context("turn ended without a final answer")
     }
 
     fn tool_batch<'a>(
@@ -491,6 +707,7 @@ impl AgentInner {
         turn: &'a DialogTurnData,
         round: &'a str,
         token: &'a CancellationToken,
+        output: &'a TurnOutput,
     ) -> ToolBatch<'a> {
         ToolBatch {
             journal,
@@ -505,6 +722,7 @@ impl AgentInner {
             round,
             permissions: &self.permissions,
             cancel: token,
+            observer: output.observer.as_ref(),
         }
     }
 
@@ -515,6 +733,10 @@ impl AgentInner {
         token: &CancellationToken,
         lifecycle: &mut TurnExecution,
         usage: &mut Option<TurnTokenUsage>,
+        turn_output: &TurnOutput,
+        model: TurnModel<'_>,
+        correcting: bool,
+        retries: u32,
     ) -> Result<(TurnBoundary, String)> {
         let mut round = ModelRoundLifecycle::new();
         let mut attempts = ModelAttempts::new(1);
@@ -531,12 +753,16 @@ impl AgentInner {
                     .map(openbitfun_core_types::Message::from),
             )
             .collect();
-        let definitions = std::iter::once(read_definition())
-            .chain(self.tools.values().map(|t| t.definition.clone()))
-            .collect();
-        let stream = run_model_attempt(token, self.model.stream(input, definitions), |response| {
+        let definitions = if correcting {
+            Vec::new()
+        } else {
+            std::iter::once(read_definition())
+                .chain(self.tools.values().map(|t| t.definition.clone()))
+                .collect()
+        };
+        let stream = run_model_attempt(token, model.stream(input, definitions), |response| {
             let response = response.0;
-            self.stream.process_stream(
+            turn_output.stream.process_stream(
                 response.stream,
                 StreamProcessor::derive_watchdog_timeout(self.model.stream_idle_timeout()),
                 response.raw_sse_rx,
@@ -574,6 +800,15 @@ impl AgentInner {
             }
         };
         record_usage(output.usage.as_ref());
+        if model.schema().is_some() {
+            if let Some(reason) = &output.partial_recovery_reason {
+                return Err(StructuredOutputError::Incomplete(reason.clone()).into());
+            }
+        }
+        ensure!(
+            !correcting || output.tool_calls.is_empty(),
+            "tool calls are forbidden during output correction"
+        );
         let text = !output.full_text.trim().is_empty();
         let thinking = !output.full_thinking.is_empty();
         let disposition = attempts.resolve_stream(
@@ -617,9 +852,10 @@ impl AgentInner {
                 &round.round_id,
                 &calls,
                 usage.clone(),
-            ),
+            )
+            .with_output_schema(model.schema(), retries),
         );
-        let batch = self.tool_batch(&calls, &journal, turn, &round.round_id, token);
+        let batch = self.tool_batch(&calls, &journal, turn, &round.round_id, token, turn_output);
         let phase = run_round_tools(
             !calls.is_empty(),
             token,
@@ -665,6 +901,9 @@ impl AgentInner {
         records.checkpoint(turn).await?;
         ensure!(!token.is_cancelled(), "turn cancelled");
         lifecycle.round_completed();
+        if correcting {
+            return Ok((TurnBoundary::Finish(None), output.full_text));
+        }
         let boundary = lifecycle
             .after_round(
                 RoundOutput {

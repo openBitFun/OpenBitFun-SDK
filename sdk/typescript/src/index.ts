@@ -26,6 +26,7 @@ export type {
   SdkErrorCode,
   SdkErrorDetails,
   SdkErrorStage,
+  StructuredOutputCapabilities,
   SessionCreateInput,
   SessionLifetime,
   Turn,

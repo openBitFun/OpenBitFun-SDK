@@ -15,6 +15,7 @@ import {
   isInitializeResult,
   isNativeToolRecovery,
   isRecoveryCapabilities,
+  isStructuredOutputCapabilities,
   isPermissionRespondResult,
   isQueryCancelResult,
   isQueryEventParams,
@@ -40,6 +41,10 @@ export function validateResponseResult<T>(method: string, value: unknown): T {
     case "session/create":
     case "session/resume":
       return validateSessionCreateResult(value) as T;
+    case "capabilities/structuredOutput":
+      return validateWireValue(isStructuredOutputCapabilities, value, "structured output capabilities") as T;
+    case "capabilities/extendedNativeToolRecovery":
+    case "capabilities/structuredToolRecovery":
     case "capabilities/recovery":
       return validateWireValue(isRecoveryCapabilities, value, "recovery capabilities") as T;
     case "session/toolRecovery":

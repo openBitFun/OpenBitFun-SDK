@@ -19,6 +19,10 @@ pub use openbitfun_runtime_ports::{InterruptedCall, ToolRecovery};
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RoundRecord {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) max_output_retries: u32,
     #[serde(default)]
     pub usage: Option<TurnTokenUsage>,
     pub session_id: String,
@@ -27,6 +31,10 @@ pub struct RoundRecord {
     pub calls: Vec<ToolCall>,
     results: Vec<Message>,
     dispatching: Option<String>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl RoundRecord {
@@ -39,6 +47,8 @@ impl RoundRecord {
     ) -> Self {
         Self {
             version: 1,
+            output_schema: None,
+            max_output_retries: 0,
             usage,
             session_id: session.into(),
             turn_id: turn.into(),
@@ -49,13 +59,34 @@ impl RoundRecord {
         }
     }
 
+    pub fn with_output_schema(mut self, schema: Option<&Value>, max_output_retries: u32) -> Self {
+        if let Some(schema) = schema {
+            self.max_output_retries = max_output_retries;
+            self.version = 2;
+            self.output_schema = Some(schema.clone());
+        }
+        self
+    }
+
+    pub fn output_schema(&self) -> Option<&Value> {
+        self.output_schema.as_ref()
+    }
+
+    pub fn max_output_retries(&self) -> u32 {
+        self.max_output_retries
+    }
+
     pub async fn load(path: &Path) -> Result<Option<Self>> {
         let Some(record) = JsonFileStore.read_optional::<Self>(path).await? else {
             return Ok(None);
         };
         ensure!(
-            record.version == 1,
-            "unsupported embedded tool recovery version"
+            match (record.version, &record.output_schema) {
+                (1, None) => record.max_output_retries == 0,
+                (2, Some(schema)) => schema.is_object() || schema.is_boolean(),
+                _ => false,
+            },
+            "unsupported tool recovery version or output contract"
         );
         let mut ids = std::collections::HashSet::new();
         ensure!(
