@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 const MAX_PROJECTED_EVENTS_PER_SESSION: usize = 2048;
 const MAX_RETAINED_TERMINAL_SESSION_PROJECTIONS: usize = 64;
+const MAX_RETAINED_TERMINAL_TOMBSTONES: usize = 256;
 
 /// How many raw materialized events stay individually replayable per Session.
 ///
@@ -49,8 +50,8 @@ pub fn attach_session_event_cursor(
 }
 
 /// Cursor attached to one event after it enters the host's ordered delivery
-/// stream. `stream_id` changes when the Runtime Host process restarts, so a
-/// cursor from an older process can never be mistaken for current progress.
+/// stream. A new Host process or a Session reopened after cursor eviction
+/// gets a fresh stream ID, so an old cursor cannot mask new events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionEventCursor {
@@ -84,6 +85,7 @@ struct JournaledEvent {
 
 #[derive(Default)]
 struct SessionProjection {
+    stream_id: String,
     cursor: u64,
     active_turn_id: Option<String>,
     events: Vec<AgenticEvent>,
@@ -138,7 +140,9 @@ impl SessionProjection {
 
     fn clear_replay_content(&mut self) {
         self.events.clear();
+        self.events.shrink_to_fit();
         self.tail.clear();
+        self.tail.shrink_to_fit();
         self.active_turn_id = None;
     }
 }
@@ -160,7 +164,8 @@ pub enum SessionEventBackfill {
 }
 
 struct JournalState {
-    stream_id: String,
+    // The ID assigned to new projections. Retained sessions keep their own ID.
+    new_session_stream_id: String,
     sequence: u64,
     sessions: HashMap<String, SessionProjection>,
 }
@@ -222,7 +227,7 @@ impl SessionEventJournal {
     fn with_stream_id(stream_id: String) -> Self {
         Self {
             state: Arc::new(Mutex::new(JournalState {
-                stream_id,
+                new_session_stream_id: stream_id,
                 sequence: 0,
                 sessions: HashMap::new(),
             })),
@@ -266,13 +271,14 @@ impl SessionEventJournal {
         event: &AgenticEvent,
         retain_terminal: bool,
     ) -> Option<SessionEventCursor> {
-        let session_id = event.session_id()?.to_string();
+        let session_id = event.session_id()?;
         let mut state = lock_state(&self.state);
         if matches!(event, AgenticEvent::SessionDeleted { .. }) {
-            if let Some(projection) = state.sessions.get_mut(&session_id) {
-                projection.clear_replay_content();
-                projection.terminal = true;
+            if state.sessions.remove(session_id).is_some() {
+                state.new_session_stream_id = uuid::Uuid::new_v4().to_string();
             }
+            drop(state);
+            self.checkpoint_saved(session_id);
             return None;
         }
         if event_turn_id(event).is_none()
@@ -286,41 +292,42 @@ impl SessionEventJournal {
         {
             return None;
         }
-        let stream_id = state.stream_id.clone();
         let next_sequence = state.sequence.saturating_add(1);
-        let (cursor, materialized) = {
-            let projection = state.sessions.entry(session_id).or_default();
-            let materialized = apply_event(projection, event);
-            if materialized {
-                projection.cursor = projection.cursor.saturating_add(1);
-                projection.last_touched = next_sequence;
-                projection.push_tail(projection.cursor, event);
-            }
-            (projection.cursor, materialized)
-        };
-        if materialized {
-            state.sequence = next_sequence;
-            prune_terminal_projections(&mut state.sessions);
+        let JournalState {
+            sessions,
+            new_session_stream_id,
+            ..
+        } = &mut *state;
+        let projection =
+            sessions
+                .entry(session_id.to_owned())
+                .or_insert_with(|| SessionProjection {
+                    stream_id: new_session_stream_id.clone(),
+                    ..SessionProjection::default()
+                });
+        if !apply_event(projection, event) {
+            return None;
         }
-        if materialized {
-            if let Some(store) = self.store.as_ref() {
-                let session_id = event.session_id().unwrap_or_default().to_string();
-                let terminal = state
-                    .sessions
-                    .get(&session_id)
-                    .is_some_and(|projection| projection.terminal);
-                // Release the lock before touching the store: an append must
-                // never stall the delivery stream it is recording.
-                drop(state);
-                if terminal && !retain_terminal {
-                    store.discard(&session_id);
-                } else {
-                    store.append(&session_id, &stream_id, cursor, event);
-                }
-                return Some(SessionEventCursor { stream_id, cursor });
+        let cursor = projection.cursor.saturating_add(1);
+        projection.cursor = cursor;
+        projection.last_touched = next_sequence;
+        projection.push_tail(cursor, event);
+        let stream_id = projection.stream_id.clone();
+        let terminal = projection.terminal;
+        state.sequence = next_sequence;
+        if terminal && prune_terminal_projections(&mut state.sessions) {
+            // A returning session can start at cursor 1 again only in a new stream.
+            state.new_session_stream_id = uuid::Uuid::new_v4().to_string();
+        }
+        drop(state);
+        if let Some(store) = &self.store {
+            if terminal && !retain_terminal {
+                store.discard(session_id);
+            } else {
+                store.append(session_id, &stream_id, cursor, event);
             }
         }
-        materialized.then_some(SessionEventCursor { stream_id, cursor })
+        Some(SessionEventCursor { stream_id, cursor })
     }
 
     /// Serve everything recorded after `cursor` on `stream_id`.
@@ -338,15 +345,15 @@ impl SessionEventJournal {
         cursor: u64,
     ) -> SessionEventBackfill {
         let state = lock_state(&self.state);
-        if state.stream_id != stream_id {
-            return SessionEventBackfill::SnapshotRequired;
-        }
         let Some(projection) = state.sessions.get(session_id) else {
             return SessionEventBackfill::SnapshotRequired;
         };
+        if projection.stream_id != stream_id {
+            return SessionEventBackfill::SnapshotRequired;
+        }
         match projection.tail_since(cursor) {
             Some(events) => SessionEventBackfill::Delta {
-                stream_id: state.stream_id.clone(),
+                stream_id: projection.stream_id.clone(),
                 cursor: projection.cursor,
                 events,
             },
@@ -356,10 +363,16 @@ impl SessionEventJournal {
 
     pub fn snapshot(&self, session_id: &str) -> SessionEventProjectionSnapshot {
         let state = lock_state(&self.state);
-        if state.sessions.contains_key(session_id) {
-            return projection_snapshot(&state, session_id);
+        if let Some(projection) = state.sessions.get(session_id) {
+            return SessionEventProjectionSnapshot {
+                session_id: session_id.to_string(),
+                stream_id: projection.stream_id.clone(),
+                cursor: projection.cursor,
+                active_turn_id: projection.active_turn_id.clone(),
+                events: projection.events.clone(),
+            };
         }
-        let live_stream_id = state.stream_id.clone();
+        let live_stream_id = state.new_session_stream_id.clone();
         drop(state);
 
         // Nothing in memory: either this Session never ran here, or this Host
@@ -391,17 +404,6 @@ impl SessionEventJournal {
             active_turn_id: projection.active_turn_id,
             events: projection.events,
         }
-    }
-}
-
-fn projection_snapshot(state: &JournalState, session_id: &str) -> SessionEventProjectionSnapshot {
-    let projection = state.sessions.get(session_id);
-    SessionEventProjectionSnapshot {
-        session_id: session_id.to_string(),
-        stream_id: state.stream_id.clone(),
-        cursor: projection.map_or(0, |projection| projection.cursor),
-        active_turn_id: projection.and_then(|projection| projection.active_turn_id.clone()),
-        events: projection.map_or_else(Vec::new, |projection| projection.events.clone()),
     }
 }
 
@@ -621,7 +623,8 @@ fn apply_event(projection: &mut SessionProjection, event: &AgenticEvent) -> bool
     true
 }
 
-fn prune_terminal_projections(sessions: &mut HashMap<String, SessionProjection>) {
+/// Returns true if at least one session cursor was forgotten.
+fn prune_terminal_projections(sessions: &mut HashMap<String, SessionProjection>) -> bool {
     let mut retained = sessions
         .iter()
         .filter_map(|(session_id, projection)| {
@@ -629,20 +632,38 @@ fn prune_terminal_projections(sessions: &mut HashMap<String, SessionProjection>)
                 .then_some((session_id.clone(), projection.last_touched))
         })
         .collect::<Vec<_>>();
-    if retained.len() <= MAX_RETAINED_TERMINAL_SESSION_PROJECTIONS {
-        return;
-    }
-    retained.sort_unstable_by(|left, right| right.1.cmp(&left.1));
-    for (session_id, _) in retained
-        .into_iter()
-        .skip(MAX_RETAINED_TERMINAL_SESSION_PROJECTIONS)
-    {
-        if let Some(projection) = sessions.get_mut(&session_id) {
-            // Keep the per-Session cursor tombstone monotonic while releasing
-            // replay content that persisted idle history can reconstruct.
-            projection.clear_replay_content();
+    if retained.len() > MAX_RETAINED_TERMINAL_SESSION_PROJECTIONS {
+        retained.sort_unstable_by(|left, right| right.1.cmp(&left.1));
+        for (session_id, _) in retained
+            .into_iter()
+            .skip(MAX_RETAINED_TERMINAL_SESSION_PROJECTIONS)
+        {
+            if let Some(projection) = sessions.get_mut(&session_id) {
+                // Keep the per-Session cursor tombstone monotonic while releasing
+                // replay content that persisted idle history can reconstruct.
+                projection.clear_replay_content();
+            }
         }
     }
+
+    let mut tombstones = sessions
+        .iter()
+        .filter_map(|(session_id, projection)| {
+            (projection.terminal && projection.events.is_empty() && projection.tail.is_empty())
+                .then_some((session_id.clone(), projection.last_touched))
+        })
+        .collect::<Vec<_>>();
+    if tombstones.len() > MAX_RETAINED_TERMINAL_TOMBSTONES {
+        tombstones.sort_unstable_by(|left, right| right.1.cmp(&left.1));
+        for (session_id, _) in tombstones
+            .into_iter()
+            .skip(MAX_RETAINED_TERMINAL_TOMBSTONES)
+        {
+            sessions.remove(&session_id);
+        }
+        return true;
+    }
+    false
 }
 
 fn replace_unique(
@@ -733,6 +754,7 @@ mod tests {
         attach_session_event_cursor, lock_state, SessionEventBackfill, SessionEventCursor,
         SessionEventJournal, SessionEventProjectionStore, StoredSessionEvents,
         MAX_REPLAYABLE_TAIL_EVENTS, MAX_RETAINED_TERMINAL_SESSION_PROJECTIONS,
+        MAX_RETAINED_TERMINAL_TOMBSTONES,
     };
     use obf_agent_core::events::{AgenticEvent, ToolEventData, ToolEventIdentity};
     use obf_agent_core::types::ReasoningContentKind;
@@ -1277,5 +1299,55 @@ mod tests {
             journal.events_since("session", "runtime-b", 9),
             SessionEventBackfill::SnapshotRequired,
         ));
+    }
+
+    #[test]
+    fn deleted_session_releases_its_projection_and_stored_events() {
+        let store = Arc::new(RecordingStore::default());
+        let journal = SessionEventJournal::with_stream_id("runtime-prune".to_string())
+            .with_store(store.clone());
+        journal.record(&turn_started("ephemeral", "t1"));
+        assert!(store.load("ephemeral").is_some());
+        journal.record(&AgenticEvent::SessionDeleted {
+            session_id: "ephemeral".to_string(),
+        });
+        assert!(!lock_state(&journal.state)
+            .sessions
+            .contains_key("ephemeral"));
+
+        assert!(store.load("ephemeral").is_none());
+        assert!(journal.snapshot("ephemeral").events.is_empty());
+    }
+
+    #[test]
+    fn bounded_tombstones_preserve_reconnect_semantics() {
+        let journal = SessionEventJournal::default();
+        let oldest = journal.record(&turn_started("session-0", "t1")).unwrap();
+        journal.record(&turn_completed("session-0", "t1"));
+        let active = journal.record(&turn_started("active", "ongoing")).unwrap();
+        let total =
+            MAX_RETAINED_TERMINAL_SESSION_PROJECTIONS + MAX_RETAINED_TERMINAL_TOMBSTONES + 20;
+        for index in 1..total {
+            let sid = format!("session-{index}");
+            journal.record(&turn_started(&sid, "t1"));
+            journal.record(&turn_completed(&sid, "t1"));
+        }
+        let retained_terminal = lock_state(&journal.state)
+            .sessions
+            .values()
+            .filter(|projection| projection.terminal)
+            .count();
+        assert_eq!(
+            retained_terminal,
+            MAX_RETAINED_TERMINAL_SESSION_PROJECTIONS + MAX_RETAINED_TERMINAL_TOMBSTONES
+        );
+        let reopened = journal.record(&turn_started("session-0", "new")).unwrap();
+        assert_eq!(reopened.cursor, oldest.cursor);
+        assert!(matches!(
+            journal.events_since("session-0", &oldest.stream_id, oldest.cursor),
+            SessionEventBackfill::SnapshotRequired
+        ));
+        assert_eq!(journal.snapshot("session-0").stream_id, reopened.stream_id);
+        assert!(delta(journal.events_since("active", &active.stream_id, active.cursor)).is_empty());
     }
 }
