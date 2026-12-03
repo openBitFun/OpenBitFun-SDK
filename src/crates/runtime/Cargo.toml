@@ -21,8 +21,8 @@ mcp-bridge = []
 test-support = []
 
 [dependencies]
-obf-agent-core = { version = "2.0.0", path = "../core", features = ["host", "stream-assembly"] }
-obf-agent-providers = { version = "2.0.0", path = "../providers", optional = true }
+obf-agent-core = { version = "0.1.0", path = "../core", features = ["host", "stream-assembly"] }
+obf-agent-providers = { version = "0.1.0", path = "../providers", optional = true }
 anyhow.workspace = true
 async-trait.workspace = true
 cap-std.workspace = true

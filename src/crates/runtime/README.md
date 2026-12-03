@@ -4,7 +4,7 @@ Embed an agent in a Rust application with `obf-agent-runtime`. The default featu
 
 ```toml
 [dependencies]
-obf-agent-runtime = "2"
+obf-agent-runtime = "0.1"
 ```
 
 Use `Agent::open(workspace, data_root, model)` with the built-in workspace reader. To register a custom tool, pass it to `AgentBuilder` before opening the agent. The workspace must be an existing directory and the data root must be an absolute path.

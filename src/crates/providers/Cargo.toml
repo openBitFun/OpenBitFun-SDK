@@ -14,7 +14,7 @@ vision-input = ["dep:base64", "dep:image", "image/bmp", "image/gif", "image/jpeg
 image-generation = ["dep:base64", "reqwest/form", "reqwest/multipart"]
 
 [dependencies]
-obf-agent-core = { version = "2.0.0", path = "../core", features = ["stream-assembly"] }
+obf-agent-core = { version = "0.1.0", path = "../core", features = ["stream-assembly"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 anyhow = { workspace = true }
 async-trait = { workspace = true }

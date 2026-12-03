@@ -4,14 +4,14 @@ Add `obf-agent-runtime` to build an agent with a built-in model, register tools,
 
 ```toml
 [dependencies]
-obf-agent-runtime = "2"
+obf-agent-runtime = "0.1"
 ```
 
 For an application that supplies its own model, use the following dependency instead. Implement `ModelProvider` and call `AgentBuilder::from_provider(model)`. Tool execution, approvals, typed output and local recovery work in both configurations.
 
 ```toml
 [dependencies]
-obf-agent-runtime = { version = "2", default-features = false }
+obf-agent-runtime = { version = "0.1", default-features = false }
 ```
 
 ## Crate and feature boundaries

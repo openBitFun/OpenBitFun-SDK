@@ -11,8 +11,8 @@ description = "Versioned local SDK Host adapter for the OpenBitFun Agent Runtime
 name = "openbitfun_sdk_host"
 
 [dependencies]
-obf-agent-core = { version = "2.0.0", path = "../../core", features = ["host"] }
-obf-agent-runtime = { version = "2.0.0", path = "../../runtime", default-features = false }
+obf-agent-core = { version = "0.1.0", path = "../../core", features = ["host"] }
+obf-agent-runtime = { version = "0.1.0", path = "../../runtime", default-features = false }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }
