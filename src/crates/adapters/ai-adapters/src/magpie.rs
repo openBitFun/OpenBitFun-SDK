@@ -8,9 +8,25 @@ use openbitfun_core_types::magpie::{
 };
 use reqwest::{Client, Response, Url};
 use serde::Deserialize;
-use std::time::Duration;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
+const DISCOVERY_TTL: Duration = Duration::from_secs(60);
+const RETRY_TTL: Duration = Duration::from_secs(10);
+const UNRECOGNIZED_TTL: Duration = Duration::from_secs(5 * 60);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct CachedCatalog {
+    expires: Instant,
+    models: Option<Arc<[MagpieModel]>>,
+}
+
+type CatalogEntry = Arc<tokio::sync::Mutex<Option<CachedCatalog>>>;
+static CATALOGS: LazyLock<Mutex<HashMap<[u8; 32], CatalogEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn gateway_root(address: &str) -> Option<Url> {
     let mut url = Url::parse(address.trim()).ok()?;
@@ -24,9 +40,81 @@ fn gateway_root(address: &str) -> Option<Url> {
         return None;
     }
     let path = url.path().trim_end_matches('/');
+    let path = [
+        "/v1/chat/completions",
+        "/v1/responses",
+        "/v1/messages",
+        "/v1/models",
+    ]
+    .iter()
+    .find_map(|suffix| path.strip_suffix(suffix))
+    .unwrap_or(path);
     let root = path.strip_suffix("/v1").unwrap_or(path).to_string();
     url.set_path(&format!("{root}/"));
     Some(url)
+}
+
+/// Read catalog facts on the inference host, using only its configured endpoint.
+/// Keep the short automatic probe separate from the full explicit discovery timeout.
+pub async fn reasoning_catalog(
+    base_url: &str,
+    request_url: Option<&str>,
+    api_key: &str,
+    proxy: &ProxyConfig,
+) -> Option<Arc<[MagpieModel]>> {
+    let root = gateway_root(base_url)?;
+    if request_url.is_some_and(|url| gateway_root(url).as_ref() != Some(&root)) {
+        return None;
+    }
+    let cache_key =
+        Sha256::digest(serde_json::to_vec(&(root.as_str(), api_key, proxy)).ok()?).into();
+    let entry = {
+        let mut catalogs = CATALOGS.lock().unwrap_or_else(|error| error.into_inner());
+        if catalogs.len() >= 128 && !catalogs.contains_key(&cache_key) {
+            catalogs.retain(|_, entry| {
+                entry.try_lock().map_or(true, |cached| {
+                    cached
+                        .as_ref()
+                        .is_none_or(|item| item.expires > Instant::now())
+                })
+            });
+        }
+        if catalogs.len() >= 128 && !catalogs.contains_key(&cache_key) {
+            Arc::new(tokio::sync::Mutex::new(None))
+        } else {
+            catalogs.entry(cache_key).or_default().clone()
+        }
+    };
+    let mut cached = entry.lock().await;
+    if let Some(current) = cached.as_ref().filter(|item| item.expires > Instant::now()) {
+        return current.models.clone();
+    }
+    let request = MagpieProbeRequest {
+        base_url: root.into(),
+        api_key: api_key.to_owned(),
+    };
+    let result = tokio::time::timeout(DISCOVERY_TIMEOUT, probe(request, Some(proxy.clone()))).await;
+    let (models, ttl) = match result {
+        Ok(result)
+            if matches!(
+                result.status,
+                MagpieProbeStatus::Ready | MagpieProbeStatus::Empty
+            ) =>
+        {
+            (Some(Arc::from(result.models)), DISCOVERY_TTL)
+        }
+        Ok(result) if result.status == MagpieProbeStatus::Unrecognized => (None, UNRECOGNIZED_TTL),
+        Ok(result) if result.status == MagpieProbeStatus::AccessDenied => (None, RETRY_TTL),
+        _ => (
+            cached.as_ref().and_then(|item| item.models.clone()),
+            RETRY_TTL,
+        ),
+    };
+    *cached = Some(CachedCatalog {
+        expires: Instant::now() + ttl,
+        models: models.clone(),
+    });
+    models
 }
 
 async fn json_body<T: serde::de::DeserializeOwned>(mut response: Response) -> Option<T> {
@@ -141,21 +229,27 @@ async fn probe_with_client(client: &Client, root: &Url, key: &str, result: &mut 
     }
     #[derive(Deserialize)]
     struct Catalog {
-        data: Vec<MagpieModel>,
+        data: Vec<serde_json::Value>,
     }
     let Some(catalog) = json_body::<Catalog>(response).await else {
         return;
     };
-    let mut seen = std::collections::HashSet::new();
-    if catalog
+    let Some(models) = catalog
         .data
+        .into_iter()
+        .map(decode_model)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    let mut seen = std::collections::HashSet::new();
+    if models
         .iter()
         .any(|model| model.id.trim().is_empty() || model.id.len() > 1024)
     {
         return;
     }
-    result.models = catalog
-        .data
+    result.models = models
         .into_iter()
         .filter(|model| seen.insert(model.id.clone()))
         .collect();
@@ -164,6 +258,30 @@ async fn probe_with_client(client: &Client, root: &Url, key: &str, result: &mut 
     } else {
         MagpieProbeStatus::Ready
     };
+}
+
+fn decode_model(mut value: serde_json::Value) -> Option<MagpieModel> {
+    let fields = value.as_object_mut()?;
+    let names = fields.remove("reasoning_levels");
+    let levels = fields.remove("supported_reasoning_levels");
+    let mut model: MagpieModel = serde_json::from_value(value).ok()?;
+    model.reasoning_levels = levels
+        .as_ref()
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|level| level.get("effort")?.as_str())
+        .chain(
+            names
+                .as_ref()
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str),
+        )
+        .map(str::to_owned)
+        .collect();
+    Some(model)
 }
 
 #[cfg(test)]
@@ -196,6 +314,101 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         (address, task)
+    }
+
+    #[tokio::test]
+    async fn reasoning_catalog_drives_magpie_requests_and_preserves_the_gateway_model_id() {
+        use crate::models_dev::{project_reasoning_catalog_with_gateway, ModelsDevCatalog};
+        use crate::providers::openai::{chat, responses};
+        use crate::{types::AIConfig, AIClient};
+
+        let model_id = "codex/gpt-6.2-astra";
+        let (base_url, task) = server(
+            json!({"name":"magpie"}),
+            200,
+            json!({"data":[
+                {"id": model_id, "reasoning": true,
+                 "supported_reasoning_levels": [{"effort":"max"},{"effort":"high"}],
+                 "reasoning_levels": ["high","max"]},
+                {"id":"off-route","reasoning":false},
+            ]}),
+        )
+        .await;
+        let proxy = ProxyConfig::default();
+        let request_url = format!("{base_url}responses");
+        assert!(reasoning_catalog(
+            &base_url,
+            Some("https://example.test/v1/responses"),
+            "",
+            &proxy
+        )
+        .await
+        .is_none());
+        let models = reasoning_catalog(&base_url, Some(&request_url), "", &proxy)
+            .await
+            .unwrap();
+        assert_eq!(models[0].id, model_id);
+        let catalog = ModelsDevCatalog::parse_str(
+            r#"{"openai":{"models":{"gpt-6.2-astra":{"reasoning":true,"reasoning_options":{"type":"effort","values":["low","xhigh"]}}}}}"#,
+        ).unwrap();
+        let preset = project_reasoning_catalog_with_gateway(
+            "responses",
+            model_id,
+            &base_url,
+            32_000,
+            None,
+            Some(&catalog),
+            None,
+            Some(&models[0]),
+        );
+        assert_eq!(
+            preset
+                .presets
+                .iter()
+                .map(|preset| preset.id.as_str())
+                .collect::<Vec<_>>(),
+            ["high", "max"]
+        );
+        assert!(preset.manual_only_preset_ids.is_empty());
+        let client = AIClient::new(
+            serde_json::from_value::<AIConfig>(json!({
+                "name": "Magpie", "base_url": base_url, "request_url": request_url, "api_key": "",
+                "model": model_id, "format": "responses", "context_window": 128_000,
+                "inline_think_in_text": true, "skip_ssl_verify": false
+            }))
+            .unwrap(),
+        )
+        .with_reasoning_preset(&preset.presets[1]);
+        let response_body =
+            responses::try_build_request_body(&client, None, vec![], None, None).unwrap();
+        assert_eq!(response_body["model"], model_id);
+        assert_eq!(response_body["reasoning"]["effort"], "max");
+        let chat_body =
+            chat::try_build_request_body(&client, &client.config.request_url, vec![], None, None)
+                .unwrap();
+        assert_eq!(chat_body["model"], model_id);
+        assert_eq!(chat_body["reasoning_effort"], "max");
+
+        let unavailable = project_reasoning_catalog_with_gateway(
+            "responses",
+            "off-route",
+            &base_url,
+            32_000,
+            None,
+            None,
+            None,
+            Some(&models[1]),
+        );
+        assert_eq!(
+            unavailable.status,
+            openbitfun_core_types::ReasoningCapabilityStatus::Unsupported
+        );
+        assert!(unavailable.presets.is_empty());
+        task.abort();
+        let cached = reasoning_catalog(&base_url, Some(&request_url), "", &proxy)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&cached, &models));
     }
 
     #[tokio::test]

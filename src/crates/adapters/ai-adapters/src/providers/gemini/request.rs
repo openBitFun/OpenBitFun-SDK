@@ -141,6 +141,14 @@ fn compile_reasoning_action(
     configured_model: &str,
     max_tokens: Option<u32>,
 ) -> Result<bool> {
+    if crate::models_dev::is_gateway_reasoning_preset(preset) {
+        return reasoning::compile_format_fallback(
+            ReasoningApiFormat::Gemini,
+            action,
+            request_body,
+            max_tokens,
+        );
+    }
     let model = preset
         .execution_model
         .as_deref()
@@ -484,12 +492,6 @@ pub(crate) fn try_build_request_body_with_context(
     );
 
     if let Some(tools) = gemini_tools {
-        let tool_names = tools
-            .iter()
-            .flat_map(shared::collect_function_declaration_names_or_object_keys)
-            .collect::<Vec<_>>();
-        shared::log_tool_names("ai::gemini_stream_request", tool_names);
-
         if !tools.is_empty() {
             request_body["tools"] = serde_json::Value::Array(tools);
             let has_function_declarations = request_body["tools"]
@@ -588,11 +590,7 @@ pub(crate) fn try_build_request_body_with_context(
         );
     }
 
-    shared::log_request_body(
-        "ai::gemini_stream_request",
-        "Gemini stream request body:",
-        &request_body,
-    );
+    shared::log_request_body("ai::gemini_stream_request", &request_body);
 
     Ok(request_body)
 }
@@ -701,7 +699,7 @@ pub(crate) async fn send_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::gemini::{code_assist, discovery};
+    use crate::providers::gemini::discovery;
 
     #[test]
     fn gemini_inline_request_limit_counts_serialized_json_only_on_public_api() {
@@ -817,26 +815,6 @@ mod tests {
                 mode == "merge"
             );
         }
-    }
-
-    #[test]
-    fn code_assist_keeps_oauth_bearer_without_api_key_header() {
-        let mut client = api_key_client("https://cloudcode-pa.googleapis.com");
-        client.config.format = "gemini-code-assist".to_string();
-        client.config.api_key = "synthetic-oauth-token".to_string();
-        let request = code_assist::apply_headers(
-            &client,
-            client
-                .client
-                .post("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"),
-        )
-        .build()
-        .unwrap();
-        assert_eq!(
-            request.headers()["authorization"],
-            "Bearer synthetic-oauth-token"
-        );
-        assert!(!request.headers().contains_key("x-goog-api-key"));
     }
 
     #[test]

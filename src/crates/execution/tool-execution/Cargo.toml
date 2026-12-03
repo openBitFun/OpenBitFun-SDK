@@ -8,11 +8,12 @@ description = "OpenBitFun tool execution primitives"
 [features]
 default = []
 shell-analysis = []
-document-read = ["dep:anydoc", "dep:pdf-inspector", "dep:roxmltree", "dep:sha2", "dep:zip"]
+document-read = ["dep:anydoc", "dep:pdf-inspector", "dep:roxmltree", "dep:sha2", "dep:zip", "dep:tar", "dep:flate2", "dep:csv"]
 web-readable = ["dep:htmd", "dep:legible", "dep:readability-js"]
 
 [dependencies]
 anydoc = { workspace = true, optional = true }
+csv = { workspace = true, optional = true }
 openbitfun-agent-tools = { version = "2.0.0", path = "../tool-contracts", features = ["computer-use-contract"] }
 openbitfun-core-types = { version = "2.0.0", path = "../../contracts/core-types" }
 openbitfun-events = { version = "2.0.0", path = "../../contracts/events" }
@@ -37,6 +38,8 @@ tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time
 tokio-util = { workspace = true, features = ["io-util"] }
 vte = { workspace = true, features = ["ansi"] }
 zip = { workspace = true, optional = true }
+tar = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

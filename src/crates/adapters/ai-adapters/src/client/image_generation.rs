@@ -31,11 +31,6 @@ const REQUEST_TIMEOUT_SECS: u64 = 180;
 /// Guard against a provider streaming an unbounded body.
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_MIME: &str = "image/png";
-/// Model ID observed in Codex Desktop's standalone Images requests. Legacy
-/// service model names described a chat orchestrator and must not be reinterpreted
-/// as image model IDs.
-const DEFAULT_CODEX_IMAGE_MODEL: &str = "gpt-image-2";
-
 /// Substrings that mean the provider refused on safety grounds rather than
 /// failing. Reported separately so the UI can say "blocked" instead of "failed".
 const CONTENT_FILTER_MARKERS: &[&str] = &[
@@ -71,10 +66,7 @@ pub struct ImageGenerationTarget<'a> {
 impl ImageGenerationTarget<'_> {
     /// Model ID sent to the image service, not an observed backend model.
     pub fn requested_model(&self) -> &str {
-        match self.dialect {
-            ImageDialect::ChatgptCodex => DEFAULT_CODEX_IMAGE_MODEL,
-            _ => self.model,
-        }
+        self.model
     }
 }
 
@@ -124,6 +116,7 @@ pub enum ImageGenerationErrorKind {
     Config,
     /// Rejected credentials.
     Auth,
+    Permission,
     /// Rate limited or quota exhausted.
     RateLimited,
     /// Rejected request, most often a dialect or parameter mismatch.
@@ -146,6 +139,7 @@ impl ImageGenerationErrorKind {
         match self {
             Self::Config => "config",
             Self::Auth => "auth",
+            Self::Permission => "permission",
             Self::RateLimited => "rate_limited",
             Self::InvalidRequest => "invalid_request",
             Self::ContentFiltered => "content_filtered",
@@ -198,11 +192,10 @@ pub(crate) fn endpoint(target: &ImageGenerationTarget<'_>) -> Result<String, Ima
         .map(str::trim)
         .filter(|url| !url.is_empty())
     {
-        return Ok(subscription_image_url(target.dialect, url));
+        return Ok(url.to_string());
     }
 
-    let base_url = subscription_image_url(target.dialect, target.base_url.trim());
-    let base = base_url.trim_end_matches('/');
+    let base = target.base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err(ImageGenerationError::config(
             "image service has no request url and no base url",
@@ -215,17 +208,6 @@ pub(crate) fn endpoint(target: &ImageGenerationTarget<'_>) -> Result<String, Ima
     } else {
         Ok(format!("{base}{path}"))
     }
-}
-
-/// Older subscription services and login resolvers may still name /responses.
-/// Translate that endpoint in memory without rewriting the saved configuration.
-fn subscription_image_url(dialect: ImageDialect, url: &str) -> String {
-    if dialect == ImageDialect::ChatgptCodex {
-        if let Some(root) = url.trim_end_matches('/').strip_suffix("/responses") {
-            return format!("{root}{}", dialect.endpoint_path());
-        }
-    }
-    url.to_string()
 }
 
 /// Rewrite a size expression to the requested separator.
@@ -341,26 +323,10 @@ fn build_body(target: &ImageGenerationTarget<'_>, request: &ImageGenerationReque
     match target.dialect {
         ImageDialect::OpenAiImages => openai_body(target, request),
         ImageDialect::DashScopeNative => dashscope_body(target, request),
-        ImageDialect::ChatgptCodex => chatgpt_codex_body(request),
+        ImageDialect::ChatgptCodex => {
+            unreachable!("retired dialect rejected before building a request")
+        }
     }
-}
-
-/// Standalone Images JSON request, matching the Codex Desktop capture.
-/// Explicit service parameters still win over the observed auto defaults.
-/// The subscription endpoint generates one image; no chat model, tools, stream,
-/// store, or n fields are sent.
-fn chatgpt_codex_body(request: &ImageGenerationRequest) -> Value {
-    let mut body = json!({
-        "model": DEFAULT_CODEX_IMAGE_MODEL,
-        "prompt": request.prompt,
-        "background": request.background.as_deref().unwrap_or("opaque"),
-        "quality": request.quality.as_deref().unwrap_or("auto"),
-        "size": request.size.as_deref().map(|size| normalize_size(size, 'x')).unwrap_or_else(|| "auto".to_string()),
-    });
-    if let Some(output_format) = request.output_format.as_deref() {
-        body["output_format"] = json!(output_format);
-    }
-    body
 }
 
 /// Where a parsed image still has to come from.
@@ -452,32 +418,6 @@ fn parse_images(
     }
 }
 
-/// Error body of a rejected subscription request.
-///
-/// The Codex backend answers JSON (`{"detail": ...}` for request problems,
-/// `{"error": {...}}` for API errors), just like a successful Images JSON response.
-fn chatgpt_codex_error(status: reqwest::StatusCode, raw: &[u8]) -> ImageGenerationError {
-    let value: Value = serde_json::from_slice(raw).unwrap_or(Value::Null);
-    if let Some(detail) = value.get("detail").and_then(Value::as_str) {
-        return ImageGenerationError::new(
-            classify_status(status),
-            format!("provider rejected the request: {detail}"),
-        );
-    }
-    if !value.is_null() {
-        return error_from_response(status, &value);
-    }
-    ImageGenerationError::new(
-        classify_status(status),
-        format!(
-            "provider rejected the request (HTTP {status}): {}",
-            String::from_utf8_lossy(&raw[..raw.len().min(200)])
-        ),
-    )
-}
-
-/// Extract a provider error from the shapes seen in the wild:
-/// `{error:{code,message}}`, `{code,message}` and DashScope's `{output:{code,message}}`.
 fn extract_error(value: &Value) -> Option<(Option<String>, String)> {
     if let Some(error) = value.get("error") {
         if let Some(message) = error.get("message").and_then(Value::as_str) {
@@ -539,7 +479,8 @@ fn dialect_reported_failure(dialect: ImageDialect, value: &Value) -> Option<Stri
 
 fn classify_status(status: reqwest::StatusCode) -> ImageGenerationErrorKind {
     match status.as_u16() {
-        401 | 403 => ImageGenerationErrorKind::Auth,
+        401 => ImageGenerationErrorKind::Auth,
+        403 => ImageGenerationErrorKind::Permission,
         429 => ImageGenerationErrorKind::RateLimited,
         408 | 504 => ImageGenerationErrorKind::Timeout,
         400 | 404 | 405 | 409 | 413 | 415 | 422 => ImageGenerationErrorKind::InvalidRequest,
@@ -685,22 +626,17 @@ pub async fn generate(
     if request.prompt.trim().is_empty() {
         return Err(ImageGenerationError::config("prompt must not be empty"));
     }
+    if target.dialect.requires_subscription() {
+        return Err(ImageGenerationError::config(
+            openbitfun_core_types::ai::UNSUPPORTED_MODEL_AUTH,
+        ));
+    }
     if let Some(binding) = &target.provider {
         return providers::generate(binding, target, &request).await;
     }
-    if target.dialect != ImageDialect::ChatgptCodex && target.model.trim().is_empty() {
+    if target.model.trim().is_empty() {
         return Err(ImageGenerationError::config("model name must not be empty"));
     }
-    if target.dialect == ImageDialect::ChatgptCodex {
-        if let Some(format) = request.output_format.as_deref() {
-            if !matches!(format, "png" | "jpeg" | "webp" | "gif") {
-                return Err(ImageGenerationError::config(
-                    "subscription image output_format must be png, jpeg, webp, or gif",
-                ));
-            }
-        }
-    }
-
     let url = endpoint(target)?;
     let client = crate::client::http::create_model_http_client(
         target.proxy.clone(),
@@ -760,10 +696,6 @@ pub async fn generate(
             ImageGenerationErrorKind::Provider,
             "image generation response exceeds the size limit",
         ));
-    }
-
-    if target.dialect == ImageDialect::ChatgptCodex && !status.is_success() {
-        return Err(chatgpt_codex_error(status, &raw));
     }
 
     let value: Value = serde_json::from_slice(&raw).map_err(|err| {
@@ -993,52 +925,6 @@ mod tests {
     }
 
     #[test]
-    fn codex_body_matches_the_desktop_images_capture() {
-        let body = chatgpt_codex_body(&ImageGenerationRequest {
-            prompt: "a red fox".to_string(),
-            ..ImageGenerationRequest::default()
-        });
-        assert_eq!(
-            body,
-            json!({
-                "model": "gpt-image-2", "prompt": "a red fox",
-                "background": "opaque", "quality": "auto", "size": "auto"
-            })
-        );
-    }
-
-    #[test]
-    fn codex_body_preserves_explicit_image_parameters() {
-        let body = chatgpt_codex_body(&ImageGenerationRequest {
-            prompt: "a red fox".to_string(),
-            quality: Some("high".to_string()),
-            background: Some("transparent".to_string()),
-            size: Some("1024*1536".to_string()),
-            n: Some(10),
-            ..ImageGenerationRequest::default()
-        });
-        assert_eq!(
-            body,
-            json!({
-                "model": "gpt-image-2", "prompt": "a red fox",
-                "background": "transparent", "quality": "high", "size": "1024x1536"
-            })
-        );
-    }
-
-    #[test]
-    fn codex_body_requests_gif_without_changing_the_image_model() {
-        let body = chatgpt_codex_body(&ImageGenerationRequest {
-            prompt: "a fox blinking in a seamless loop".to_string(),
-            output_format: Some("gif".to_string()),
-            ..ImageGenerationRequest::default()
-        });
-        assert_eq!(body["output_format"], "gif");
-        assert_eq!(body["model"], "gpt-image-2");
-        assert_eq!(body["size"], "auto");
-    }
-
-    #[test]
     fn dashscope_body_nests_prompt_and_uses_star_separator() {
         let body = dashscope_body(
             &target(
@@ -1176,6 +1062,10 @@ mod tests {
             ImageGenerationErrorKind::Auth
         );
         assert_eq!(
+            classify_status(reqwest::StatusCode::FORBIDDEN),
+            ImageGenerationErrorKind::Permission
+        );
+        assert_eq!(
             classify_status(reqwest::StatusCode::TOO_MANY_REQUESTS),
             ImageGenerationErrorKind::RateLimited
         );
@@ -1211,174 +1101,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subscription_posts_images_json_without_discovering_a_chat_model() {
-        use axum::{http::HeaderMap, routing::post, Json, Router};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let app = Router::new().route("/images/generations", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
-                assert_eq!(headers["authorization"], "Bearer sk-test");
-                assert_eq!(headers["chatgpt-account-id"], "test-account");
-                assert_eq!(headers["originator"], "openbitfun");
-                assert_eq!(body, json!({"model":"gpt-image-2", "prompt":"a red fox", "background":"opaque", "quality":"auto", "size":"auto"}));
-                Json(json!({"created":1793849136_u64,"background":"opaque","quality":"medium","size":"1254x1254",
-                    "data":[{"b64_json":"iVBORw0KGgo=", "generation_id":"test-generation"}],
-                    "usage":{"total_tokens":2494}}))
-            }));
-            axum::serve(listener, app).await.unwrap();
-        });
-        let headers = HashMap::from([
-            ("ChatGPT-Account-ID".to_string(), "test-account".to_string()),
-            ("originator".to_string(), "openbitfun".to_string()),
-        ]);
-        let mut target = target(ImageDialect::ChatgptCodex, &base_url);
-        let legacy_url = format!("{base_url}/responses");
-        target.request_url = Some(&legacy_url);
-        target.model = "legacy-chat-model";
-        target.custom_headers = Some(&headers);
-        let result = generate(
-            &target,
-            ImageGenerationRequest {
-                prompt: "a red fox".to_string(),
-                ..ImageGenerationRequest::default()
-            },
-        )
-        .await;
-        server.abort();
-        let response = result.unwrap();
-        assert_eq!(response.images.len(), 1);
-        assert_eq!(response.images[0].mime, "image/png");
-        assert_eq!(
-            response.images[0].bytes,
-            BASE64_STANDARD.decode("iVBORw0KGgo=").unwrap()
-        );
-    }
-
-    #[test]
-    fn subscription_legacy_endpoints_are_adapted_without_changing_api_key_routes() {
-        let root = "https://chatgpt.com/backend-api/codex";
-        let expected = format!("{root}/images/generations");
-        for base in [
-            root.to_string(),
-            format!("{root}/responses/"),
-            expected.clone(),
-        ] {
-            assert_eq!(
-                endpoint(&target(ImageDialect::ChatgptCodex, &base)).unwrap(),
-                expected
-            );
-        }
-        for old_model in ["", "gpt-6.1-sol", "gpt-6-astra", "gpt-image-2.6-sunburst"] {
-            let mut saved = target(ImageDialect::ChatgptCodex, root);
-            saved.model = old_model;
-            assert_eq!(saved.requested_model(), "gpt-image-2");
-            assert_eq!(
-                build_body(&saved, &ImageGenerationRequest::default())["model"],
-                "gpt-image-2"
-            );
-        }
-        let mut api = target(ImageDialect::OpenAiImages, root);
-        api.request_url = Some("https://gateway.example/responses");
-        assert_eq!(endpoint(&api).unwrap(), "https://gateway.example/responses");
-    }
-
-    #[test]
-    fn subscription_json_errors_and_empty_images_are_reported() {
-        let error = chatgpt_codex_error(
-            reqwest::StatusCode::UNAUTHORIZED,
-            br#"{"detail":"login expired"}"#,
-        );
-        assert_eq!(error.kind, ImageGenerationErrorKind::Auth);
-        assert!(error.message.contains("login expired"));
-        let error = chatgpt_codex_error(reqwest::StatusCode::BAD_REQUEST, br#"{"error":{"code":"content_policy_violation","message":"blocked by safety system"}}"#);
-        assert_eq!(error.kind, ImageGenerationErrorKind::ContentFiltered);
-        assert!(
-            parse_images(ImageDialect::ChatgptCodex, &json!({"data":[]}))
-                .unwrap()
-                .is_empty()
-        );
-        assert!(parse_images(
-            ImageDialect::ChatgptCodex,
-            &json!({"data":[{"b64_json":"invalid-base64"}]})
-        )
-        .is_err());
-    }
-
-    #[cfg(feature = "subscription-auth")]
-    #[tokio::test]
-    #[ignore = "requires a real Codex login; performs one billed image generation"]
-    async fn probe_codex_subscription_image_generation() {
-        let options = crate::subscription_auth::SubscriptionHttpOptions::default();
-        let credential = crate::subscription_auth::resolve_with_options(
-            crate::subscription_auth::SubscriptionProvider::Codex,
-            &options,
-        )
-        .await
-        .expect("codex credential");
-        let target = ImageGenerationTarget {
-            dialect: ImageDialect::ChatgptCodex,
-            base_url: credential.base_url.as_deref().unwrap_or_default(),
-            request_url: credential.request_url.as_deref(),
-            model: "",
-            api_key: &credential.api_key,
-            custom_headers: Some(&credential.extra_headers),
-            custom_headers_mode: None,
-            skip_ssl_verify: false,
-            num_inference_steps: None,
-            guidance_scale: None,
-            provider: None,
-            proxy: None,
+    async fn retired_image_dialect_fails_before_network_io() {
+        let target = target(ImageDialect::ChatgptCodex, "");
+        let request = ImageGenerationRequest {
+            prompt: "example".into(),
+            ..Default::default()
         };
-        println!(
-            "Testing subscription image generation: endpoint={} requested_model={}",
-            endpoint(&target).unwrap(),
-            DEFAULT_CODEX_IMAGE_MODEL
-        );
-        let output_format = std::env::var("PROBE_CODEX_IMAGE_OUTPUT_FORMAT").ok();
-        let prompt = std::env::var("PROBE_CODEX_IMAGE_PROMPT").unwrap_or_else(|_| "A cute minimalist mascot icon with a rounded-rectangle body, two small friendly oval eyes, and a short top antenna ending in a round joystick knob. Use a playful, harmonious color palette selected randomly for each generation, with no fixed colors. Centered composition, clean uncluttered background, polished product illustration.".to_string());
-        let response = generate(
-            &target,
-            ImageGenerationRequest {
-                prompt,
-                output_format: output_format.clone(),
-                ..ImageGenerationRequest::default()
-            },
-        )
-        .await
-        .expect("subscription image generation");
-        assert!(!response.images.is_empty());
-        let output_dir =
-            std::env::var_os("PROBE_CODEX_IMAGE_OUTPUT_DIR").map(std::path::PathBuf::from);
-        if let Some(directory) = output_dir.as_ref() {
-            tokio::fs::create_dir_all(directory)
-                .await
-                .expect("image output directory");
-        }
-        for (index, image) in response.images.into_iter().enumerate() {
-            assert!(sniff_mime(&image.bytes).is_some());
-            println!(
-                "Generated image: requested_model={} mime={} bytes={}",
-                DEFAULT_CODEX_IMAGE_MODEL,
-                image.mime,
-                image.bytes.len()
-            );
-            if let Some(directory) = output_dir.as_ref() {
-                let extension = match image.mime.as_str() {
-                    "image/jpeg" => "jpg",
-                    "image/webp" => "webp",
-                    "image/gif" => "gif",
-                    _ => "png",
-                };
-                let path = directory.join(format!("codex-images-{}.{}", index + 1, extension));
-                tokio::fs::write(&path, &image.bytes)
-                    .await
-                    .expect("generated image file");
-                println!("Saved generated image: {}", path.display());
-            }
-            if output_format.as_deref() == Some("gif") {
-                assert_eq!(image.mime, "image/gif", "provider must return a real GIF");
-            }
-        }
+        assert!(generate(&target, request)
+            .await
+            .unwrap_err()
+            .message
+            .contains("unsupported authentication method"));
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@ use crate::stream::types::gemini::GeminiSSEData;
 use crate::stream::types::unified::UnifiedResponse;
 use anyhow::{anyhow, Result};
 use eventsource_stream::Eventsource;
-use log::{error, trace};
+use log::error;
 use openbitfun_core_types::errors::AiProviderError;
 use reqwest::Response;
 use serde_json::Value;
@@ -12,8 +12,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
-
-const AI_STREAM_RESPONSE_TARGET: &str = "ai::gemini_stream_response";
 
 static GEMINI_STREAM_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -139,45 +137,6 @@ pub async fn handle_gemini_stream(
     ttft_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
 ) {
-    handle_gemini_stream_inner(
-        response,
-        tx_event,
-        tx_raw_sse,
-        ttft_timeout,
-        idle_timeout,
-        false,
-    )
-    .await;
-}
-
-/// Code Assist wraps the ordinary Gemini event in a response envelope.
-/// Keep that translation at the adapter boundary; public Gemini remains flat.
-pub async fn handle_gemini_code_assist_stream(
-    response: Response,
-    tx_event: mpsc::UnboundedSender<Result<UnifiedResponse>>,
-    tx_raw_sse: Option<mpsc::UnboundedSender<String>>,
-    ttft_timeout: Option<Duration>,
-    idle_timeout: Option<Duration>,
-) {
-    handle_gemini_stream_inner(
-        response,
-        tx_event,
-        tx_raw_sse,
-        ttft_timeout,
-        idle_timeout,
-        true,
-    )
-    .await;
-}
-
-async fn handle_gemini_stream_inner(
-    response: Response,
-    tx_event: mpsc::UnboundedSender<Result<UnifiedResponse>>,
-    tx_raw_sse: Option<mpsc::UnboundedSender<String>>,
-    ttft_timeout: Option<Duration>,
-    idle_timeout: Option<Duration>,
-    code_assist: bool,
-) {
     let mut stream = response.bytes_stream().eventsource();
     let mut received_finish_reason = false;
     let mut tool_call_state = GeminiToolCallState::new();
@@ -227,8 +186,7 @@ async fn handle_gemini_stream_inner(
         };
 
         let raw = sse.data;
-        stats.record_sse_event("data");
-        trace!(target: AI_STREAM_RESPONSE_TARGET, "Gemini SSE: {:?}", raw);
+        stats.record_sse_event();
 
         if let Some(ref tx) = tx_raw_sse {
             let _ = tx.send(raw.clone());
@@ -250,14 +208,6 @@ async fn handle_gemini_stream_inner(
                 let _ = tx_event.send(Err(anyhow!(error_msg)));
                 return;
             }
-        };
-
-        // Top-level errors retain priority over an optional response envelope.
-        // Raw SSE is captured before translation for diagnostics and replay.
-        let event_json = if code_assist && event_json.get("error").is_none() {
-            event_json.get("response").cloned().unwrap_or(event_json)
-        } else {
-            event_json
         };
 
         if let Some(mut provider_error) = extract_api_error(&event_json) {
@@ -301,12 +251,6 @@ async fn handle_gemini_stream_inner(
             }
         }
 
-        trace!(
-            target: AI_STREAM_RESPONSE_TARGET,
-            "Gemini unified responses: {:?}",
-            unified_responses
-        );
-
         for unified_response in unified_responses {
             timeout_controller.observe_unified_response(&unified_response);
             stats.record_unified_response(&unified_response);
@@ -323,7 +267,6 @@ mod tests {
 
     async fn parse_http_event(
         event: serde_json::Value,
-        code_assist: bool,
     ) -> (Vec<anyhow::Result<super::UnifiedResponse>>, Vec<String>) {
         use axum::{body::Body, extract::State, http::header, routing::get, Router};
         async fn serve(
@@ -358,8 +301,7 @@ mod tests {
             .unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (raw_tx, mut raw_rx) = tokio::sync::mpsc::unbounded_channel();
-        super::handle_gemini_stream_inner(response, tx, Some(raw_tx), None, None, code_assist)
-            .await;
+        super::handle_gemini_stream(response, tx, Some(raw_tx), None, None).await;
         let mut events = Vec::new();
         while let Some(event) = rx.recv().await {
             events.push(event);
@@ -373,54 +315,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn code_assist_http_envelope_retains_text_signature_usage_and_completion() {
+    async fn gemini_stream_retains_text_signature_usage_and_completion() {
         let payload = serde_json::json!({
             "candidates":[{"content":{"parts":[{"text":"answer","thoughtSignature":"fixture-signature"}]},"finishReason":"STOP"}],
             "usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":5,"totalTokenCount":25}
         });
-        for (event, code_assist) in [
-            (payload.clone(), false),
-            (payload.clone(), true),
-            (
-                serde_json::json!({"response":payload,"traceId":"fixture-trace"}),
-                true,
-            ),
-        ] {
-            let (events, raw) = parse_http_event(event.clone(), code_assist).await;
-            assert!(events.iter().all(Result::is_ok));
-            let events: Vec<_> = events.into_iter().map(Result::unwrap).collect();
-            assert!(events
-                .iter()
-                .any(|event| event.text.as_deref() == Some("answer")));
-            assert!(events
-                .iter()
-                .any(|event| event.thinking_signature.as_deref() == Some("fixture-signature")));
-            assert!(events
-                .iter()
-                .any(|event| event.finish_reason.as_deref() == Some("STOP")));
-            assert!(events.iter().any(|event| event
-                .usage
-                .as_ref()
-                .is_some_and(
-                    |usage| usage.prompt_token_count == 20 && usage.candidates_token_count == 5
-                )));
-            assert_eq!(raw, vec![event.to_string()]);
-        }
+        let (events, raw) = parse_http_event(payload.clone()).await;
+        assert!(events.iter().all(Result::is_ok));
+        let events: Vec<_> = events.into_iter().map(Result::unwrap).collect();
+        assert!(events
+            .iter()
+            .any(|event| event.text.as_deref() == Some("answer")));
+        assert!(events
+            .iter()
+            .any(|event| event.thinking_signature.as_deref() == Some("fixture-signature")));
+        assert!(events
+            .iter()
+            .any(|event| event.finish_reason.as_deref() == Some("STOP")));
+        assert!(events.iter().any(|event| event
+            .usage
+            .as_ref()
+            .is_some_and(
+                |usage| usage.prompt_token_count == 20 && usage.candidates_token_count == 5
+            )));
+        assert_eq!(raw, vec![payload.to_string()]);
     }
 
     #[tokio::test]
-    async fn code_assist_wrapped_errors_are_classified_and_public_gemini_does_not_guess_envelopes()
-    {
-        let (events, _) = parse_http_event(serde_json::json!({"response":{"error":{"status":"RESOURCE_EXHAUSTED","message":"quota exhausted"}}}), true).await;
-        assert!(events
-            .into_iter()
-            .any(|event| event.err().is_some_and(|error| error
-                .downcast_ref::<super::AiProviderError>()
-                .is_some_and(|error| error.category == ErrorCategory::RateLimit
-                    || error.category == ErrorCategory::ProviderQuota))));
+    async fn public_gemini_rejects_an_unexpected_envelope() {
         let (events, _) = parse_http_event(
             serde_json::json!({"response":{"candidates":[{"finishReason":"STOP"}]}}),
-            false,
         )
         .await;
         assert!(events.iter().any(Result::is_err));
@@ -555,18 +479,15 @@ mod tests {
 
     #[tokio::test]
     async fn prompt_feedback_block_reason_with_empty_candidates_maps_to_content_filtered() {
-        let (events, _) = parse_http_event(
-            serde_json::json!({
-                "modelVersion": "gemini-3-pro-preview",
-                "promptFeedback": { "blockReason": "SAFETY" },
-                "usageMetadata": {
-                    "promptTokenCount": 50,
-                    "candidatesTokenCount": 0,
-                    "totalTokenCount": 50
-                }
-            }),
-            false,
-        )
+        let (events, _) = parse_http_event(serde_json::json!({
+            "modelVersion": "gemini-3-pro-preview",
+            "promptFeedback": { "blockReason": "SAFETY" },
+            "usageMetadata": {
+                "promptTokenCount": 50,
+                "candidatesTokenCount": 0,
+                "totalTokenCount": 50
+            }
+        }))
         .await;
 
         let ok_events: Vec<_> = events.into_iter().map(Result::unwrap).collect();

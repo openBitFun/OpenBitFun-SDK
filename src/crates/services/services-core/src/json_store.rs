@@ -231,7 +231,7 @@ impl JsonFileStore {
         let parse_duration = parse_started_at.elapsed();
         let total_duration = started_at.elapsed();
 
-        if total_duration >= Duration::from_millis(80) || metadata.len() >= 1024 * 1024 {
+        if total_duration >= Duration::from_millis(80) {
             debug!(
                 "Read JSON file: path={} type={} size_bytes={} metadata_duration_ms={} read_duration_ms={} parse_duration_ms={} total_duration_ms={}",
                 path.display(),

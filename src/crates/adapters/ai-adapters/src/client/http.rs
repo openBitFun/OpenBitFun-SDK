@@ -539,10 +539,7 @@ mod tests {
         server.abort();
     }
 
-    // A separate process keeps reqwest's environment cache and proxy variables
-    // isolated from concurrent tests. The existing auth feature supplies the
-    // platform-safe process helper without adding a production dependency.
-    #[cfg(feature = "subscription-auth")]
+    // A child process isolates environment-proxy settings from other tests.
     #[tokio::test]
     async fn router_proxy_policy_preserves_environment_explicit_and_disabled_routes() {
         use super::create_router_http_client;

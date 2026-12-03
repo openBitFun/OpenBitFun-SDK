@@ -24,7 +24,6 @@ pub(super) fn public_endpoint(url: &str) -> bool {
 
 fn free_model(client: &AIClient, model: &str) -> bool {
     public_endpoint(&client.config.request_url)
-        && client.subscription_provider_key().is_none()
         && (model.ends_with("-free")
             || matches!(model, "big-pickle" | "grok-code")
             || crate::opencode_catalog::cached_free_model(

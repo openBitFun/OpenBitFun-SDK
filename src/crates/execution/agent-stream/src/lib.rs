@@ -467,16 +467,6 @@ impl StreamContext {
         }
     }
 
-    fn preferred_thinking(&self) -> &str {
-        if !self.full_reasoning_summary.is_empty() {
-            &self.full_reasoning_summary
-        } else if !self.full_reasoning_text.is_empty() {
-            &self.full_reasoning_text
-        } else {
-            &self.full_thinking
-        }
-    }
-
     fn mark_first_stream_chunk(&mut self) {
         if self.first_chunk_ms.is_none() {
             self.first_chunk_ms = Some(elapsed_ms_u64(self.stream_started_at));
@@ -1078,51 +1068,12 @@ impl StreamProcessor {
     /// Print stream processing end log
     fn log_stream_result(&self, ctx: &StreamContext) {
         debug!(
-            "Stream loop ended: text_chunks={}, thinking_chunks={}, tool_calls({}), first_chunk_ms={:?}, first_visible_output_ms={:?}: {}",
+            "Stream loop ended: text_chunks={}, thinking_chunks={}, tool_calls={}, first_chunk_ms={:?}, first_visible_output_ms={:?}",
             ctx.text_chunks_count,
             ctx.thinking_chunks_count,
             ctx.tool_calls.len(),
             ctx.first_chunk_ms,
-            ctx.first_visible_output_ms,
-            ctx.tool_calls
-                .iter()
-                .map(|tc| tc.tool_name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-
-        if log::log_enabled!(log::Level::Debug) {
-            let preferred_thinking = ctx.preferred_thinking();
-            if !preferred_thinking.is_empty() {
-                debug!(target: "ai::stream_processor", "Full thinking content: \n{}", preferred_thinking);
-            }
-            if !ctx.full_text.is_empty() {
-                debug!(target: "ai::stream_processor", "Full text content: \n{}", ctx.full_text);
-            }
-            if !ctx.tool_calls.is_empty() {
-                let log_str: String = ctx
-                    .tool_calls
-                    .iter()
-                    .map(|tc| {
-                        format!(
-                            "Tool name: {}, arguments: {}\n",
-                            tc.tool_name,
-                            serde_json::to_string(&tc.arguments)
-                                .unwrap_or_else(|_| "Serialization failed".to_string())
-                        )
-                    })
-                    .collect();
-                debug!(target: "ai::stream_processor", "Tool call details: \n{}", log_str);
-            }
-        }
-
-        trace!(
-            "Returning StreamResult: thinking_len={}, text_len={}, tool_calls={}, has_usage={}, has_effective_output={}",
-            ctx.preferred_thinking().len(),
-            ctx.full_text.len(),
-            ctx.tool_calls.len(),
-            ctx.usage.is_some(),
-            ctx.has_effective_output
+            ctx.first_visible_output_ms
         );
     }
 

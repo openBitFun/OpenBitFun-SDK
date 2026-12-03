@@ -247,10 +247,6 @@ async fn authorize(client: &AIClient) -> Result<()> {
     if let Some(auth) = &client.request_authorization {
         auth.validate().await?;
     }
-    #[cfg(feature = "subscription-auth")]
-    if let Some(identity) = &client.account_identity {
-        identity.validate(client).await?;
-    }
     Ok(())
 }
 
@@ -289,19 +285,18 @@ async fn connect(
         let status = response.status();
         let headers = response.headers().clone();
         let body = response.text().await?;
-        if super::sse::is_provider_concurrency_limit(status, &body) {
-            permit.concurrency_rejected(Duration::from_millis(
-                super::sse::provider_recovery_hint_ms(&headers, &body).unwrap_or(2000),
-            ));
-        }
-        return Err(super::sse::http_provider_error(
+        let retry_after_ms = super::sse::provider_recovery_hint_ms(&headers, &body);
+        let (error, concurrency_limited) = super::sse::http_provider_error(
             "Responses WebSocket",
             status,
             &body,
             "handshake rejected",
-            super::sse::provider_recovery_hint_ms(&headers, &body),
-        )
-        .into());
+            retry_after_ms,
+        );
+        if concurrency_limited {
+            permit.concurrency_rejected(Duration::from_millis(retry_after_ms.unwrap_or(2000)));
+        }
+        return Err(error.into());
     }
     let expected = tungstenite::handshake::derive_accept_key(key.as_bytes());
     if response

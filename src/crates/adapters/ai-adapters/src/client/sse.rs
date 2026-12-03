@@ -118,9 +118,7 @@ pub(super) fn transport_provider_error(label: &str, error: &reqwest::Error) -> A
     provider_error
 }
 
-fn provider_error_code(body: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    let error = value.get("error").unwrap_or(&value);
+fn provider_error_code(error: &serde_json::Value) -> Option<String> {
     ["code", "type", "status"].iter().find_map(|field| {
         error.get(field).and_then(|value| match value {
             serde_json::Value::String(value) => Some(value.clone()),
@@ -130,46 +128,49 @@ fn provider_error_code(body: &str) -> Option<String> {
     })
 }
 
-pub(crate) fn http_provider_error(
+pub(super) fn http_provider_error(
     label: &str,
     status: StatusCode,
     error_text: &str,
     error_kind: &str,
     retry_after_ms: Option<u64>,
-) -> AiProviderError {
+) -> (AiProviderError, bool) {
+    let body: serde_json::Value = serde_json::from_str(error_text)
+        .unwrap_or_else(|_| serde_json::Value::String(error_text.to_owned()));
+    let fields = body.get("error").unwrap_or(&body);
+    let message = fields
+        .get("message")
+        .unwrap_or(fields)
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let mut error = AiProviderError::from_parts(
         format!("{} {} {}: {}", label, error_kind, status, error_text),
         Some(label.to_string()),
-        provider_error_code(error_text),
+        provider_error_code(fields),
         Some(status.as_u16()),
     )
     .with_retry_after_ms(retry_after_ms);
-    // Kimi Coding reports exhausted concurrent-request capacity as 403 with
-    // access_terminated_error. Preserve those raw facts, but do not tell the
-    // user to replace valid credentials or use permission-error backoff.
-    if is_provider_concurrency_limit(status, error_text) {
+
+    // Only an explicit concurrency limit should reduce parallelism for this credential.
+    let concurrency_limited = (status == StatusCode::FORBIDDEN
+        || (status == StatusCode::TOO_MANY_REQUESTS && error.category == ErrorCategory::RateLimit))
+        && (message.contains("concurrent request limit")
+            || message.contains("concurrency limit")
+            || message.contains("concurrency exceeded")
+            || matches!(
+                error.provider_code.as_deref(),
+                Some(
+                    "concurrency_limit_exceeded"
+                        | "concurrent_request_limit_exceeded"
+                        | "too_many_concurrent_requests"
+                )
+            ));
+    if status == StatusCode::FORBIDDEN && (message.contains("request limit") || concurrency_limited)
+    {
         error.category = ErrorCategory::RateLimit;
     }
-    error
-}
-
-pub(super) fn is_provider_concurrency_limit(status: StatusCode, body: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return false;
-    };
-    let error = value.get("error").unwrap_or(&value);
-    let message = error
-        .get("message")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let explicit_capacity_message = message.contains("concurrent request limit")
-        || message.contains("concurrency limit")
-        || message.contains("concurrency exceeded");
-    explicit_capacity_message
-        && (status == StatusCode::TOO_MANY_REQUESTS
-            || (status == StatusCode::FORBIDDEN
-                && provider_error_code(body).as_deref() == Some("access_terminated_error")))
+    (error, concurrency_limited)
 }
 
 fn exponential_retry_delay_ms(attempt: usize) -> u64 {
@@ -433,17 +434,6 @@ where
         {
             authorization.validate().await?;
         }
-        #[cfg(feature = "subscription-auth")]
-        if let Some((client, identity)) = account_client.and_then(|client| {
-            client
-                .account_identity
-                .as_ref()
-                .map(|identity| (client, identity))
-        }) {
-            // Queueing may outlive logout, disable, refresh or seat replacement.
-            identity.validate(client).await?;
-        }
-        #[cfg(not(feature = "subscription-auth"))]
         let _ = account_client;
         let queue_wait_ms = elapsed_ms_u64(queue_started_at);
         if queue_wait_ms > 0 {
@@ -517,8 +507,14 @@ where
                     } else {
                         "error"
                     };
-                    let concurrency_limited = is_provider_concurrency_limit(status, &error_text);
-                    let retry_status = if concurrency_limited {
+                    let (mut provider_error, concurrency_limited) = http_provider_error(
+                        label,
+                        status,
+                        &error_text,
+                        error_kind,
+                        provider_recovery_hint_ms(&headers, &error_text),
+                    );
+                    let retry_status = if provider_error.category == ErrorCategory::RateLimit {
                         StatusCode::TOO_MANY_REQUESTS
                     } else {
                         status
@@ -532,13 +528,6 @@ where
                         warn!("{} provider concurrency limit reached; subsequent requests will wait for stream capacity", label);
                     }
                     drop(request_permit);
-                    let mut provider_error = http_provider_error(
-                        label,
-                        status,
-                        &error_text,
-                        error_kind,
-                        provider_recovery_hint_ms(&headers, &error_text),
-                    );
                     if error_body_timed_out && status != StatusCode::PAYLOAD_TOO_LARGE {
                         // Keep the HTTP status, but do not report a partially
                         // received 403 as a confirmed credential failure.
@@ -719,6 +708,7 @@ mod tests {
     };
 
     const CONCURRENCY_ERROR: &str = r#"{"error":{"message":"You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again.","type":"access_terminated_error"}}"#;
+    const PERMISSION_CONCURRENCY_ERROR: &str = r#"{"error":{"message":"You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again.","type":"permission_error","param":"","code":null}}"#;
 
     #[tokio::test]
     async fn single_attempt_connection_refused_preserves_network_category() {
@@ -938,33 +928,66 @@ mod tests {
     }
 
     #[test]
-    fn provider_concurrency_403_is_rate_limit_not_permission() {
-        let error = http_provider_error(
-            "OpenAI Streaming API",
-            StatusCode::FORBIDDEN,
-            CONCURRENCY_ERROR,
-            "client error",
-            None,
-        );
-        assert_eq!(error.category, ErrorCategory::RateLimit);
-        assert_eq!(error.http_status, Some(403));
-        assert_eq!(
-            error.provider_code.as_deref(),
-            Some("access_terminated_error")
-        );
-        assert_eq!(error.detail().retryable, Some(true));
+    fn forbidden_request_limits_are_retryable() {
+        for (body, expected_code, concurrent) in [
+            (CONCURRENCY_ERROR, Some("access_terminated_error"), true),
+            (PERMISSION_CONCURRENCY_ERROR, Some("permission_error"), true),
+            (
+                r#"{"error":{"message":"REQUEST LIMIT reached","type":"permission_error"}}"#,
+                Some("permission_error"),
+                false,
+            ),
+            ("Per-minute request limit", None, false),
+            (
+                r#"{"error":{"code":"too_many_concurrent_requests"}}"#,
+                Some("too_many_concurrent_requests"),
+                true,
+            ),
+        ] {
+            let (error, concurrency_limited) = http_provider_error(
+                "OpenAI Streaming API",
+                StatusCode::FORBIDDEN,
+                body,
+                "client error",
+                None,
+            );
+            assert_eq!(error.category, ErrorCategory::RateLimit, "{body}");
+            assert_eq!(error.http_status, Some(403));
+            assert_eq!(error.provider_code.as_deref(), expected_code);
+            assert_eq!(concurrency_limited, concurrent, "{body}");
+            assert!(openbitfun_agent_stream::retry::should_retry_error(&error));
+        }
     }
 
     #[test]
-    fn other_access_terminated_errors_remain_permission_errors() {
-        let error = http_provider_error(
-            "OpenAI Streaming API",
-            StatusCode::FORBIDDEN,
-            r#"{"error":{"message":"Access to this model has been terminated","type":"access_terminated_error"}}"#,
-            "client error",
-            None,
-        );
-        assert_eq!(error.category, ErrorCategory::Permission);
+    fn request_limit_matching_preserves_other_http_errors() {
+        for (status, body, category) in [
+            (
+                StatusCode::FORBIDDEN,
+                r#"{"error":{"message":"Access to this model has been terminated","type":"access_terminated_error"}}"#,
+                ErrorCategory::Permission,
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                r#"{"error":{"message":"Access denied","param":"request limit"}}"#,
+                ErrorCategory::Permission,
+            ),
+            (
+                StatusCode::UNAUTHORIZED,
+                "request limit",
+                ErrorCategory::Auth,
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":{"code":"insufficient_quota","message":"Concurrent request limit"}}"#,
+                ErrorCategory::ProviderQuota,
+            ),
+        ] {
+            let (error, concurrency_limited) =
+                http_provider_error("OpenAI Streaming API", status, body, "client error", None);
+            assert_eq!(error.category, category, "{body}");
+            assert!(!concurrency_limited, "{body}");
+        }
     }
 
     #[derive(Clone)]
@@ -1023,7 +1046,7 @@ mod tests {
         State(state): State<RetryFixtureState>,
     ) -> impl IntoResponse {
         if state.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-            (StatusCode::FORBIDDEN, CONCURRENCY_ERROR).into_response()
+            (StatusCode::FORBIDDEN, PERMISSION_CONCURRENCY_ERROR).into_response()
         } else {
             (
                 [("content-type", "text/event-stream")],
@@ -1325,7 +1348,7 @@ mod tests {
 
     #[test]
     fn http_error_uses_structured_code_before_generic_message() {
-        let error = http_provider_error(
+        let (error, _) = http_provider_error(
             "OpenAI Responses API",
             StatusCode::BAD_REQUEST,
             r#"{"error":{"code":"context_length_exceeded","message":"Request failed"}}"#,
@@ -1343,7 +1366,7 @@ mod tests {
 
     #[test]
     fn no_body_bad_request_is_not_assumed_to_be_context_overflow() {
-        let error = http_provider_error(
+        let (error, _) = http_provider_error(
             "OpenAI Responses API",
             StatusCode::BAD_REQUEST,
             "400 status code (no body)",
@@ -1643,7 +1666,7 @@ mod tests {
             Some(MAX_PROVIDER_RECOVERY_HINT_MS)
         );
         assert_eq!(body_recovery_hint_ms("not json", 1000), None);
-        let error = http_provider_error(
+        let (error, _) = http_provider_error(
             "OpenAI Responses API",
             StatusCode::TOO_MANY_REQUESTS,
             r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":90}}"#,

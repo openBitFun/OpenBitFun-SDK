@@ -468,9 +468,3 @@ mod tests {
         assert!(super::api_key_plan("http://opencode.ai/zen/go/v1").is_none());
     }
 }
-
-/// Public catalog only; account overrides are merged by the Console adapter.
-#[cfg(feature = "subscription-auth")]
-pub(crate) async fn base_catalog_value(client: &reqwest::Client) -> Result<serde_json::Value> {
-    Ok(serde_json::to_value(load_base_catalog(client).await?)?)
-}

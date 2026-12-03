@@ -163,9 +163,6 @@ fn request_options(client: &AIClient, format: ApiFormat, extra: Option<&Value>) 
         ApiFormat::OpenAIChat => {
             openai::chat::try_build_request_body(client, url, vec![], None, extra)
         }
-        ApiFormat::OpenAIResponses if openai::codex_chatgpt::is_codex_chatgpt_endpoint(url) => {
-            openai::codex_chatgpt::try_build_request_body(client, None, vec![], None, extra)
-        }
         ApiFormat::OpenAIResponses => {
             openai::responses::try_build_request_body(client, None, vec![], None, extra)
         }
@@ -174,9 +171,6 @@ fn request_options(client: &AIClient, format: ApiFormat, extra: Option<&Value>) 
         }
         ApiFormat::Gemini => {
             gemini::request::try_build_request_body(client, None, vec![], None, extra)
-        }
-        ApiFormat::GeminiCodeAssist => {
-            gemini::code_assist::image_budget_request_options(client, extra)
         }
         ApiFormat::Relay => Ok(serde_json::json!({})),
     }
@@ -189,9 +183,7 @@ fn output_reserve(config: &AIConfig, format: ApiFormat, options: &Value) -> usiz
             .or_else(|| options["max_tokens"].as_u64()),
         ApiFormat::OpenAIResponses => options["max_output_tokens"].as_u64(),
         ApiFormat::Anthropic => options["max_tokens"].as_u64(),
-        ApiFormat::Gemini | ApiFormat::GeminiCodeAssist => {
-            options["generationConfig"]["maxOutputTokens"].as_u64()
-        }
+        ApiFormat::Gemini => options["generationConfig"]["maxOutputTokens"].as_u64(),
         ApiFormat::Relay => None,
     };
     cap.map_or_else(
@@ -267,7 +259,7 @@ impl Budget {
                 .iter()
                 .any(|key| options.get(key).is_some_and(|value| !value.is_null()));
         let mut policy = VisionTokenPolicy::for_model(model);
-        if matches!(format, ApiFormat::Gemini | ApiFormat::GeminiCodeAssist) {
+        if matches!(format, ApiFormat::Gemini) {
             let generation = options
                 .get("generationConfig")
                 .or_else(|| options.get("generation_config"));
@@ -320,7 +312,7 @@ pub(in crate::client) fn validate_override(
         ApiFormat::OpenAIChat => ("messages", None),
         ApiFormat::Anthropic => ("messages", Some("system")),
         ApiFormat::OpenAIResponses => ("input", Some("instructions")),
-        ApiFormat::Gemini | ApiFormat::GeminiCodeAssist => ("contents", Some("systemInstruction")),
+        ApiFormat::Gemini => ("contents", Some("systemInstruction")),
         ApiFormat::Relay => return Ok(false),
     };
     let Some(override_messages) = body.get(key) else {
@@ -372,10 +364,7 @@ pub(in crate::client) fn validate_override(
     }
     let budget = Budget::for_request(client, tools, context, Some(body))?;
     let mut saw_image = false;
-    let gemini = matches!(
-        budget.format,
-        ApiFormat::Gemini | ApiFormat::GeminiCodeAssist
-    );
+    let gemini = matches!(budget.format, ApiFormat::Gemini);
     let cost = count(override_messages, budget.policy, gemini, &mut saw_image);
     if saw_image {
         budget.check_image_scope()?;

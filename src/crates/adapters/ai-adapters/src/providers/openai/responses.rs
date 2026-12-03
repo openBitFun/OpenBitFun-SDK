@@ -244,11 +244,7 @@ fn try_build_request_body_with_context(
         });
     }
 
-    shared::log_request_body(
-        TARGET,
-        "Responses stream request body (excluding tools):",
-        &request_body,
-    );
+    shared::log_request_body(TARGET, &request_body);
 
     common::attach_tools(&mut request_body, openai_tools, TARGET);
     log_prompt_cache_diagnostics(&request_body);
@@ -320,24 +316,6 @@ pub(crate) async fn send_stream(
     trace: Option<ModelExchangeTraceConfig>,
     request_context: Option<ModelRequestContext>,
 ) -> Result<StreamResponse> {
-    // Codex CLI's ChatGPT-login backend (`chatgpt.com/backend-api/codex`)
-    // speaks a constrained Responses dialect with several extra
-    // requirements (flat tool schema, mandatory `instructions`,
-    // `store: false`, no `max_output_tokens`, etc.). Keep that adapter
-    // self-contained so the standard Responses path stays untouched.
-    if super::codex_chatgpt::is_codex_chatgpt_endpoint(&client.config.request_url) {
-        return super::codex_chatgpt::send_stream(
-            client,
-            messages,
-            tools,
-            extra_body,
-            max_tries,
-            trace,
-            request_context,
-        )
-        .await;
-    }
-
     let url = client.config.request_url.clone();
     let request_context = shared::prepare_request_context(client, request_context);
     debug!(

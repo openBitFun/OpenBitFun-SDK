@@ -6,10 +6,6 @@ pub(crate) enum ApiFormat {
     OpenAIResponses,
     Anthropic,
     Gemini,
-    /// Google Cloud Code Assist (`cloudcode-pa.googleapis.com`) used by
-    /// `gemini-cli` in personal-OAuth mode. The wire format is the regular
-    /// Gemini body, but wrapped as `{ "model", "project", "request": { ... } }`.
-    GeminiCodeAssist,
     /// A model of another device of the account, run through its model
     /// relay (`client::relay_transport`).
     Relay,
@@ -23,8 +19,8 @@ impl ApiFormat {
             "response" | "responses" => Ok(Self::OpenAIResponses),
             "anthropic" => Ok(Self::Anthropic),
             "gemini" | "google" => Ok(Self::Gemini),
-            "gemini-code-assist" | "gemini_code_assist" | "code-assist" => {
-                Ok(Self::GeminiCodeAssist)
+            format if openbitfun_core_types::ai::is_retired_subscription_format(format) => {
+                Err(anyhow!(openbitfun_core_types::ai::UNSUPPORTED_MODEL_AUTH))
             }
             super::relay_transport::RELAY_FORMAT => Ok(Self::Relay),
             _ => Err(anyhow!("Unknown API format: {}", value)),
@@ -42,10 +38,10 @@ mod tests {
             assert_eq!(ApiFormat::parse(format).unwrap(), ApiFormat::Gemini);
         }
         for format in ["gemini-code-assist", "gemini_code_assist", "code-assist"] {
-            assert_eq!(
-                ApiFormat::parse(format).unwrap(),
-                ApiFormat::GeminiCodeAssist
-            );
+            assert!(ApiFormat::parse(format)
+                .unwrap_err()
+                .to_string()
+                .contains("provider API key"));
         }
     }
 

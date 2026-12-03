@@ -795,24 +795,3 @@ fn responses_does_not_count_an_image_against_only_part_of_an_external_history() 
         input.as_object_mut().unwrap().remove(key);
     }
 }
-
-#[cfg(feature = "subscription-auth")]
-#[tokio::test]
-async fn codex_preflight_ignores_output_fields_removed_by_the_subscription_route() {
-    let mut config = config();
-    config.format = "responses".into();
-    config.request_url = "https://chatgpt.com/backend-api/codex/responses".into();
-    config.context_window = 32_000;
-    config.max_tokens = Some(8_000);
-    let client = crate::AIClient::new(config)
-        .with_subscription_provider(crate::subscription_auth::SubscriptionProvider::Codex);
-    client
-        .prepare_message_inputs(
-            vec![uploaded(&png(512, 512))],
-            None,
-            None,
-            Some(&json!({"max_output_tokens":22_000})),
-        )
-        .await
-        .unwrap();
-}

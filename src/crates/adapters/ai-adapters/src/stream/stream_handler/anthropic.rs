@@ -146,15 +146,10 @@ pub async fn handle_anthropic_stream(
             }
         };
 
-        let include_sensitive_diagnostics = crate::diagnostics::include_sensitive_diagnostics();
-        if include_sensitive_diagnostics {
-            trace!(target: AI_STREAM_RESPONSE_TARGET, "Anthropic SSE: {:?}", sse);
-        }
-
         let event_type = sse.event;
         let data = sse.data;
         trace_anthropic_sse_event_if_useful(&event_type, &data);
-        stats.record_sse_event(&event_type);
+        stats.record_sse_event();
 
         if let Some(ref tx) = tx_raw_sse {
             let _ = tx.send(format!("[{}] {}", event_type, data));
@@ -457,10 +452,6 @@ fn should_trace_anthropic_sse_event(event_type: &str, _data: &str) -> bool {
 }
 
 fn trace_anthropic_sse_event_if_useful(event_type: &str, data: &str) {
-    if should_log_full_stream_events(crate::diagnostics::include_sensitive_diagnostics()) {
-        return;
-    }
-
     if !should_trace_anthropic_sse_event(event_type, data) {
         return;
     }
@@ -471,10 +462,6 @@ fn trace_anthropic_sse_event_if_useful(event_type: &str, data: &str) {
         event_type,
         data.len()
     );
-}
-
-fn should_log_full_stream_events(include_sensitive_diagnostics: bool) -> bool {
-    include_sensitive_diagnostics
 }
 
 fn should_trace_unified_response(response: &UnifiedResponse) -> bool {
@@ -489,16 +476,9 @@ fn should_trace_unified_response(response: &UnifiedResponse) -> bool {
 }
 
 fn trace_unified_response_if_useful(response: &UnifiedResponse) {
-    if should_log_full_stream_events(crate::diagnostics::include_sensitive_diagnostics()) {
-        trace!(
-            target: AI_STREAM_RESPONSE_TARGET,
-            "Anthropic unified response full: {:?}",
-            response
-        );
-        return;
-    }
-
-    if !should_trace_unified_response(response) {
+    if !log::log_enabled!(target: AI_STREAM_RESPONSE_TARGET, log::Level::Trace)
+        || !should_trace_unified_response(response)
+    {
         return;
     }
 
@@ -556,8 +536,8 @@ fn emit_normalized_response(
 #[cfg(test)]
 mod tests {
     use super::{
-        provider_error_from_sse_message, should_log_full_stream_events,
-        should_trace_anthropic_sse_event, should_trace_unified_response,
+        provider_error_from_sse_message, should_trace_anthropic_sse_event,
+        should_trace_unified_response,
     };
     use crate::stream::types::unified::{UnifiedResponse, UnifiedToolCall};
     use openbitfun_core_types::errors::ErrorCategory;
@@ -632,11 +612,5 @@ mod tests {
             finish_reason: Some("tool_use".to_string()),
             ..UnifiedResponse::default()
         }));
-    }
-
-    #[test]
-    fn full_anthropic_stream_trace_follows_sensitive_diagnostics_preference() {
-        assert!(should_log_full_stream_events(true));
-        assert!(!should_log_full_stream_events(false));
     }
 }

@@ -29,19 +29,19 @@
 "aes-gcm" = "0.10"
 "anydoc" = "=0.2.4"
 "anyhow" = "1.0"
-"apple-native-keyring-store" = { "version" = "1.0.1", "features" = ["keychain"] }
 "async-trait" = "0.1.89"
 "axum" = { "version" = "0.8", "features" = ["json"] }
 "base64" = "0.22"
 "cap-std" = "4.0.3"
 "chrono" = { "version" = "0.4", "default-features" = false, "features" = ["serde", "clock", "std"] }
 "chrono-tz" = "0.10.4"
+"csv" = "1.4"
 "dashmap" = "6"
-"dirs" = "6.0"
 "dunce" = "1"
 "encoding_rs" = "0.8.35"
 "eventsource-stream" = "0.2.3"
 "filetime" = "0.2"
+"flate2" = "1.0"
 "fs2" = "0.4"
 "futures" = { "version" = "0.3.31", "default-features" = false, "features" = ["std"] }
 "futures-util" = "0.3.31"
@@ -55,7 +55,6 @@
 "indexmap" = "2"
 "jsonrepair-rs" = { "version" = "0.2.7", "default-features" = false }
 "jsonschema" = { "version" = "0.64", "default-features" = false }
-"keyring-core" = "1.0.0"
 "libc" = "0.2"
 "log" = "0.4"
 "pdf-inspector" = { "version" = "1.17.0", "default-features" = false }
@@ -70,6 +69,7 @@
 "serde_yaml" = "0.9"
 "sha2" = "0.10"
 "similar" = "2.5"
+"tar" = "0.4"
 "tempfile" = "3"
 "thiserror" = "2"
 "tokenizers" = { "version" = "0.22.2", "default-features" = false }
@@ -85,7 +85,5 @@
 "which" = "8.0"
 "win32job" = "2.0"
 "windows" = "0.61"
-"windows-native-keyring-store" = "1.1.0"
-"zbus-secret-service-keyring-store" = { "version" = "1.0.0", "features" = ["crypto-rust"] }
 "zip" = { "version" = "4.6", "default-features" = false, "features" = ["deflate"] }
 

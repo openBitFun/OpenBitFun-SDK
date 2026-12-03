@@ -237,13 +237,6 @@ impl ChatPermissionDecisionProvider {
                 return Err("approval model timed out".into());
             }
         };
-        debug!(
-            target: "ai::permission",
-            "Chat permission approval raw response: request_id={}, text={}, reasoning_content={:?}",
-            input.request_id,
-            response.text,
-            response.reasoning_content
-        );
         let outcome = parse_permission_protocol(response.text.trim()).map_err(|error| {
             warn!(
                 "Chat permission approval response could not be parsed: request_id={}, duration_ms={}, error={}",
@@ -352,11 +345,6 @@ impl JevPermissionDecisionProvider {
                 error,
             )
         })?;
-        debug!(
-            target: "ai::permission",
-            "Jev permission approval request prepared: model={}, request_id={}, body_bytes={}",
-            self.config.model, request_id, body.to_string().len()
-        );
         let value: Value = tokio::select! {
             _ = cancellation.cancelled() => {
                 warn!(
@@ -421,13 +409,6 @@ impl JevPermissionDecisionProvider {
                         format!("failed to read Jev response: {error}"),
                     )
                 })?;
-                debug!(
-                    target: "ai::permission",
-                    "Jev permission approval raw response: model={}, request_id={}, response={}",
-                    self.config.model,
-                    request_id,
-                    raw_response
-                );
                 serde_json::from_str::<Value>(&raw_response).map_err(|error| {
                     warn!(
                         "Jev permission approval response was invalid: model={}, request_id={}, error={}",

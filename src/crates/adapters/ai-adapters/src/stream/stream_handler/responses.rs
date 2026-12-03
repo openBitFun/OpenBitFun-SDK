@@ -8,7 +8,7 @@ use crate::stream::types::unified::UnifiedResponse;
 use anyhow::{anyhow, Result};
 use eventsource_stream::Eventsource;
 use futures::{Stream, StreamExt};
-use log::{debug, error, trace};
+use log::{debug, error};
 use openbitfun_agent_stream::ToolCallCompletion;
 use openbitfun_core_types::errors::AiProviderError;
 use openbitfun_core_types::ReasoningContentKind;
@@ -18,8 +18,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc;
-
-const AI_STREAM_RESPONSE_TARGET: &str = "ai::responses_stream_response";
 
 fn extract_response_prompt_cache_key_hash(response: Option<&Value>) -> Option<String> {
     response
@@ -146,11 +144,6 @@ fn emit_unified_response(
     unified_response: UnifiedResponse,
 ) {
     timeout_controller.observe_unified_response(&unified_response);
-    trace!(
-        target: AI_STREAM_RESPONSE_TARGET,
-        "Responses unified response: {:?}",
-        unified_response
-    );
     stats.record_unified_response(&unified_response);
     let _ = tx_event.send(Ok(unified_response));
 }
@@ -514,8 +507,7 @@ pub(crate) async fn handle_responses_events<'a>(
         };
 
         let raw = sse;
-        stats.record_sse_event("data");
-        trace!(target: AI_STREAM_RESPONSE_TARGET, "Responses SSE: {:?}", raw);
+        stats.record_sse_event();
         if let Some(ref tx) = tx_raw_sse {
             let _ = tx.send(raw.clone());
         }
@@ -574,7 +566,6 @@ pub(crate) async fn handle_responses_events<'a>(
                 return false;
             }
         };
-        stats.increment(format!("event:{}", event.kind));
 
         match event.kind.as_str() {
             "response.created" => {

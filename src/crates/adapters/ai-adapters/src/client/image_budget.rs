@@ -219,7 +219,7 @@ fn user_parts(content: &Option<String>, format: ApiFormat) -> Option<Vec<Value>>
     {
         return None;
     }
-    if matches!(format, ApiFormat::Gemini | ApiFormat::GeminiCodeAssist)
+    if matches!(format, ApiFormat::Gemini)
         && !crate::providers::GeminiMessageConverter::is_user_content_parts(&parts)
     {
         return None;

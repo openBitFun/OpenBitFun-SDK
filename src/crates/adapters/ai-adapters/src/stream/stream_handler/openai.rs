@@ -5,7 +5,7 @@ use crate::stream::types::openai::OpenAISSEData;
 use crate::stream::types::unified::UnifiedResponse;
 use anyhow::{anyhow, Result};
 use eventsource_stream::Eventsource;
-use log::{error, trace, warn};
+use log::error;
 use openbitfun_core_types::errors::AiProviderError;
 use reqwest::Response;
 use serde_json::Value;
@@ -17,8 +17,6 @@ const OPENAI_CHAT_COMPLETION_CHUNK_OBJECT: &str = "chat.completion.chunk";
 /// non-streaming `chat.completion` frame instead of a true `chunk`. That final
 /// frame is the only one carrying authoritative usage, so we accept it too.
 const OPENAI_CHAT_COMPLETION_OBJECT: &str = "chat.completion";
-const AI_STREAM_RESPONSE_TARGET: &str = "ai::openai_stream_response";
-
 #[derive(Debug)]
 struct OpenAIResponseNormalizer {
     inline_think_parser: InlineThinkParser,
@@ -150,8 +148,7 @@ pub async fn handle_openai_stream(
         };
 
         let raw = sse.data;
-        stats.record_sse_event("data");
-        trace!(target: AI_STREAM_RESPONSE_TARGET, "OpenAI SSE: {:?}", raw);
+        stats.record_sse_event();
         if let Some(ref tx) = tx_raw_sse {
             let _ = tx.send(raw.clone());
         }
@@ -189,13 +186,6 @@ pub async fn handle_openai_stream(
 
         if !is_valid_chat_completion_chunk_weak(&event_json) {
             stats.increment("skip:non_standard_event");
-            warn!(
-                "Skipping non-standard OpenAI SSE event; object={}",
-                event_json
-                    .get("object")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("<missing>")
-            );
             continue;
         }
 
@@ -215,26 +205,13 @@ pub async fn handle_openai_stream(
         let tool_call_count = sse_data.first_choice_tool_call_count();
         if tool_call_count > 1 {
             stats.increment("chunk:multi_tool_call");
-            warn!(
-                "OpenAI SSE chunk contains {} tool calls in the first choice; emitting indexed tool deltas",
-                tool_call_count
-            );
         }
 
         let has_empty_choices = sse_data.is_choices_empty();
         let unified_responses = sse_data.into_unified_responses();
-        trace!(
-            target: AI_STREAM_RESPONSE_TARGET,
-            "OpenAI unified responses: {:?}",
-            unified_responses
-        );
         if unified_responses.is_empty() {
             if has_empty_choices {
                 stats.increment("skip:empty_choices_no_usage");
-                warn!(
-                    "Ignoring OpenAI SSE chunk with empty choices and no usage payload: {}",
-                    raw
-                );
                 // Ignore keepalive/metadata chunks with empty choices and no usage payload.
                 continue;
             }

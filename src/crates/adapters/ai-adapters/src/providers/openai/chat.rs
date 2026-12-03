@@ -343,11 +343,7 @@ fn try_build_request_body_with_context(
         include_usage_by_default(&mut request_body);
     }
 
-    shared::log_request_body(
-        "ai::openai_stream_request",
-        "OpenAI stream request body (excluding tools):",
-        &request_body,
-    );
+    shared::log_request_body("ai::openai_stream_request", &request_body);
 
     common::attach_tools(&mut request_body, openai_tools, "ai::openai_stream_request");
 

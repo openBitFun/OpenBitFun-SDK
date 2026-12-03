@@ -211,6 +211,8 @@ pub(crate) async fn test_connection(
                     response_time_ms,
                     model_response: Some(response.text),
                     message_code: None,
+                    error_category: None,
+                    http_status: None,
                     error_details: None,
                 })
             } else {
@@ -219,12 +221,15 @@ pub(crate) async fn test_connection(
                     response_time_ms,
                     model_response: Some(response.text),
                     message_code: Some(ConnectionTestMessageCode::ToolCallsNotDetected),
+                    error_category: None,
+                    http_status: None,
                     error_details: None,
                 })
             }
         }
         Err(e) => {
             let response_time_ms = elapsed_ms_u64(start_time);
+            let provider = e.downcast_ref::<AiProviderError>();
             let error_msg = format!("{}", e);
             debug!("test connection failed: {}", error_msg);
             Ok(ConnectionTestResult {
@@ -232,6 +237,8 @@ pub(crate) async fn test_connection(
                 response_time_ms,
                 model_response: None,
                 message_code: connection_error_message_code(&error_msg),
+                error_category: provider.map(|e| e.category.clone()),
+                http_status: provider.and_then(|e| e.http_status),
                 error_details: Some(error_msg),
             })
         }
@@ -300,6 +307,8 @@ pub(crate) async fn test_image_input_connection(
                     response_time_ms: elapsed_ms_u64(start_time),
                     model_response: Some(response.text),
                     message_code: None,
+                    error_category: None,
+                    http_status: None,
                     error_details: None,
                 })
             } else {
@@ -314,11 +323,14 @@ pub(crate) async fn test_image_input_connection(
                     response_time_ms: elapsed_ms_u64(start_time),
                     model_response: Some(response.text),
                     message_code: Some(ConnectionTestMessageCode::ImageInputCheckFailed),
+                    error_category: None,
+                    http_status: None,
                     error_details: Some(detail),
                 })
             }
         }
         Err(e) => {
+            let provider = e.downcast_ref::<AiProviderError>();
             let error_msg = format!("{}", e);
             debug!("test image input connection failed: {}", error_msg);
             Ok(ConnectionTestResult {
@@ -326,6 +338,8 @@ pub(crate) async fn test_image_input_connection(
                 response_time_ms: elapsed_ms_u64(start_time),
                 model_response: None,
                 message_code: connection_error_message_code(&error_msg),
+                error_category: provider.map(|e| e.category.clone()),
+                http_status: provider.and_then(|e| e.http_status),
                 error_details: Some(error_msg),
             })
         }
@@ -571,6 +585,8 @@ mod tests {
             ProbeServer::spawn(Some((StatusCode::UNAUTHORIZED, TOOLS_DISABLED)), None).await;
         let result = test_connection(&server.client, 5).await.unwrap();
         assert!(!result.success);
+        assert_eq!(result.http_status, Some(401));
+        assert_eq!(result.error_category, Some(ErrorCategory::Auth));
         assert!(result.error_details.unwrap().contains("401"));
         assert_eq!(server.state.requests.lock().unwrap().len(), 1);
     }

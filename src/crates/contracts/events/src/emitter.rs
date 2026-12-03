@@ -2,7 +2,6 @@
 ///
 /// All event sending interfaces for all platforms, core layer sends events through this trait
 use async_trait::async_trait;
-use log::{debug, info};
 
 /// Event emitter trait
 ///
@@ -82,8 +81,7 @@ pub struct NullEmitter;
 
 #[async_trait]
 impl EventEmitter for NullEmitter {
-    async fn emit(&self, event_name: &str, _payload: serde_json::Value) -> anyhow::Result<()> {
-        debug!("NullEmitter: ignore event {}", event_name);
+    async fn emit(&self, _event_name: &str, _payload: serde_json::Value) -> anyhow::Result<()> {
         Ok(())
     }
 }
@@ -94,8 +92,8 @@ pub struct LoggingEmitter;
 
 #[async_trait]
 impl EventEmitter for LoggingEmitter {
-    async fn emit(&self, event_name: &str, payload: serde_json::Value) -> anyhow::Result<()> {
-        info!("Event [{}]: {:?}", event_name, payload);
+    async fn emit(&self, event_name: &str, _payload: serde_json::Value) -> anyhow::Result<()> {
+        log::trace!("Event emitted: name={}", event_name);
         Ok(())
     }
 }
