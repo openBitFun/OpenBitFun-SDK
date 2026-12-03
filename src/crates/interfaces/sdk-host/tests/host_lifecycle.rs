@@ -4,8 +4,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use openbitfun_agent_runtime::event_queue::{EventQueue, EventQueueConfig};
-use openbitfun_agent_runtime::sdk::{
+use obf_agent_core::events::{AgenticEvent, ToolEventData, ToolEventIdentity};
+use obf_agent_core::ports::{
+    ClockPort, PermissionAuditRecord, PermissionAuditStorePort, PermissionGrant,
+    PermissionReplyStorePort, RuntimeServiceCapability, RuntimeServicePort,
+};
+use obf_agent_core::types::ErrorCategory;
+use obf_agent_runtime::host::event_queue::{EventQueue, EventQueueConfig};
+use obf_agent_runtime::host::{
     AgentDialogTurnPort, AgentDialogTurnRequest, AgentEventSource, AgentRuntimeBuilder,
     AgentSessionClosePort, AgentSessionCreateRequest, AgentSessionCreateResult,
     AgentSessionDeleteRequest, AgentSessionListRequest, AgentSessionManagementPort,
@@ -18,12 +24,6 @@ use openbitfun_agent_runtime::sdk::{
     AgentTurnSettlementStatus, DialogSubmitOutcome, PermissionRequest, PermissionRequestManager,
     PermissionRequestSource, PermissionRequestSourceKind, PortError, PortErrorKind, PortResult,
     SessionState,
-};
-use openbitfun_core_types::ErrorCategory;
-use openbitfun_events::{AgenticEvent, ToolEventData, ToolEventIdentity};
-use openbitfun_runtime_ports::{
-    ClockPort, PermissionAuditRecord, PermissionAuditStorePort, PermissionGrant,
-    PermissionReplyStorePort, RuntimeServiceCapability, RuntimeServicePort,
 };
 use openbitfun_sdk_host::host::{
     ConnectionControl, HostOutput, SdkHostConfig, SdkHostConnection, SdkWorkspace, SdkWorkspaces,
@@ -3458,7 +3458,7 @@ async fn permission_request_is_streamed_and_can_be_allowed_once() {
         .unwrap();
     assert!(matches!(
         unrelated.wait().await,
-        openbitfun_agent_runtime::permission::PermissionWaitOutcome::Cancelled { .. }
+        obf_agent_runtime::host::permission::PermissionWaitOutcome::Cancelled { .. }
     ));
 
     let pending = permissions
@@ -3503,8 +3503,8 @@ async fn permission_request_is_streamed_and_can_be_allowed_once() {
     let resolution = pending.wait().await;
     assert!(matches!(
         resolution,
-        openbitfun_agent_runtime::permission::PermissionWaitOutcome::Replied(
-            openbitfun_agent_runtime::sdk::PermissionReply::Once
+        obf_agent_runtime::host::permission::PermissionWaitOutcome::Replied(
+            obf_agent_runtime::host::PermissionReply::Once
         )
     ));
 
@@ -3583,8 +3583,8 @@ async fn permission_request_is_streamed_and_can_be_allowed_once() {
     assert_eq!(output.recv().await.unwrap()["result"]["accepted"], true);
     assert!(matches!(
         rejected.wait().await,
-        openbitfun_agent_runtime::permission::PermissionWaitOutcome::Replied(
-            openbitfun_agent_runtime::sdk::PermissionReply::Reject { feedback }
+        obf_agent_runtime::host::permission::PermissionWaitOutcome::Replied(
+            obf_agent_runtime::host::PermissionReply::Reject { feedback }
         ) if feedback.as_deref() == Some("not needed")
     ));
 
@@ -3609,8 +3609,8 @@ async fn permission_request_is_streamed_and_can_be_allowed_once() {
         tokio::time::timeout(Duration::from_secs(1), expired.wait())
             .await
             .expect("permission timeout must settle through the Runtime owner"),
-        openbitfun_agent_runtime::permission::PermissionWaitOutcome::Replied(
-            openbitfun_agent_runtime::sdk::PermissionReply::Reject { feedback }
+        obf_agent_runtime::host::permission::PermissionWaitOutcome::Replied(
+            obf_agent_runtime::host::PermissionReply::Reject { feedback }
         ) if feedback.as_deref() == Some("SDK permission response timed out")
     ));
 

@@ -12,17 +12,8 @@ except ModuleNotFoundError:  # Python < 3.11
     import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
-MEMBERS = [
-    "contracts/core-types", "contracts/events", "contracts/permission-contracts",
-    "contracts/runtime-ports", "execution/agent-runtime", "execution/agent-stream",
-    "execution/runtime-services", "execution/tool-contracts", "execution/tool-execution",
-    "adapters/ai-adapters", "services/services-core", "assembly/agent",
-]
-# The same fixtures are used by product compatibility tests and SDK member tests.
-RESOURCES = [
-    "LICENSE",
-    "src/crates/services/legacy-migration/tests/fixtures/v0.2.19/home/projects/c--fixture-workspace/sessions/session-1",
-]
+MEMBERS = ["core", "providers", "runtime"]
+RESOURCES = ["LICENSE"]
 
 
 def manifest(path):
@@ -96,7 +87,7 @@ def export(dest, offline):
     text = "".join(f"[{section}]\n" + "".join(f"{json.dumps(k)} = {inline(v)}\n" for k, v in values.items()) + "\n"
                    for section, values in sections.items())
     (dest / "Cargo.toml").write_text(text)
-    # Start at the versions actually used by the product. Cargo removes packages
+    # Start at the versions in the SDK lockfile. Cargo removes packages
     # outside this workspace when resolving the new graph.
     shutil.copyfile(ROOT / "Cargo.lock", dest / "Cargo.lock")
     command = ["cargo", "metadata", "--format-version", "1"]
@@ -104,7 +95,7 @@ def export(dest, offline):
         command.append("--offline")
     subprocess.run(command, cwd=dest, stdout=subprocess.DEVNULL, check=True)
     metadata = json.loads(subprocess.check_output([*command, "--locked"], cwd=dest))
-    # A different registry resolution or a dropped transitive product patch can
+    # A different registry resolution or a dropped transitive patch can
     # compile successfully while changing runtime behavior.
     def locked_sources(path):
         return {
@@ -115,7 +106,7 @@ def export(dest, offline):
     sdk_sources = locked_sources(dest / "Cargo.lock")
     drift = sdk_sources - locked_sources(ROOT / "Cargo.lock")
     if drift:
-        raise ValueError(f"SDK dependency differs from the product lockfile: {sorted(drift)}")
+        raise ValueError(f"SDK dependency differs from the SDK workspace lockfile: {sorted(drift)}")
     locked_names = {name for name, *_ in sdk_sources}
     for registry, patches in root.get("patch", {}).items():
         if patched := locked_names.intersection(patches):
@@ -128,7 +119,7 @@ def export(dest, offline):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("destination", type=Path, help="new directory outside the product checkout")
+    parser.add_argument("destination", type=Path, help="new directory outside the SDK checkout")
     parser.add_argument("--offline", action="store_true", help="resolve with the local Cargo registry cache")
     args = parser.parse_args()
     target = args.destination.absolute()

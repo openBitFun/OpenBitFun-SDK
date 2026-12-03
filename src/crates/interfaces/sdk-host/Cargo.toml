@@ -1,6 +1,8 @@
 [package]
 name = "openbitfun-sdk-host"
+publish = false
 version.workspace = true
+license-file.workspace = true
 authors.workspace = true
 edition.workspace = true
 description = "Versioned local SDK Host adapter for the OpenBitFun Agent Runtime"
@@ -9,11 +11,9 @@ description = "Versioned local SDK Host adapter for the OpenBitFun Agent Runtime
 name = "openbitfun_sdk_host"
 
 [dependencies]
+obf-agent-core = { version = "2.0.0", path = "../../core", features = ["host"] }
+obf-agent-runtime = { version = "2.0.0", path = "../../runtime", default-features = false }
 async-trait = { workspace = true }
-openbitfun-agent-runtime = { path = "../../execution/agent-runtime", features = ["agent-runtime", "structured-output"] }
-openbitfun-core-types = { path = "../../contracts/core-types" }
-openbitfun-events = { path = "../../contracts/events" }
-openbitfun-runtime-ports = { path = "../../contracts/runtime-ports", features = ["agent-api"] }
 futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -25,10 +25,7 @@ uuid = { workspace = true }
 
 [features]
 default = []
-ts = ["dep:ts-rs", "openbitfun-core-types/ts"]
-
-[dev-dependencies]
-openbitfun-runtime-ports = { path = "../../contracts/runtime-ports", features = ["permission"] }
+ts = ["dep:ts-rs", "obf-agent-core/ts"]
 
 [lints]
 workspace = true

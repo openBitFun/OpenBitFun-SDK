@@ -28,7 +28,7 @@ app = directory / "consumer"
 (app / "src").mkdir(parents=True)
 flags = ["--offline"] if args.offline else []
 version = manifest(sdk / "Cargo.toml")["workspace"]["package"]["version"]
-dependency = 'path = "../OpenBitFun-SDK/src/crates/assembly/agent"'
+dependency = 'path = "../OpenBitFun-SDK/src/crates/runtime"'
 if args.registry:
     package_dir = directory / "packages"
     subprocess.run(["cargo", "package", "--registry", "crates-io", "--workspace",
@@ -50,27 +50,33 @@ if args.registry:
                 dep["registry"] = None
         path.write_text(json.dumps(row) + "\n")
     registry_url = (registry / "index").as_uri()
-    (app / ".cargo").mkdir()
-    (app / ".cargo/config.toml").write_text(
+    (directory / ".cargo").mkdir()
+    (directory / ".cargo/config.toml").write_text(
         f'[registries.rehearsal]\nindex = {json.dumps(registry_url)}\n'
         f'[source.rehearsal]\nregistry = {json.dumps(registry_url)}\nreplace-with = "archives"\n'
         f'[source.archives]\nlocal-registry = {json.dumps(str(registry))}\n')
     dependency = f'version = "={version}", registry = "rehearsal"'
-(app / "Cargo.toml").write_text('''[package]
-name = "export-consumer"
+
+
+def write_consumer_manifest(project, name, runtime_dependency):
+    (project / "Cargo.toml").write_text(f'''[package]
+name = "{name}"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-openbitfun-agent = { DEPENDENCY, features = ["in-process"] }
+obf-agent-runtime = {{ {runtime_dependency} }}
 async-trait = "0.1"
 futures = "0.3"
-schemars = { version = "1", features = ["derive"] }
-serde = { version = "1", features = ["derive"] }
+schemars = {{ version = "1", features = ["derive"] }}
+serde = {{ version = "1", features = ["derive"] }}
 anyhow = "1"
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "macros", "time"] }
-'''.replace('DEPENDENCY', dependency))
+tokio = {{ version = "1", features = ["rt", "macros", "time"] }}
+''')
+
+
+write_consumer_manifest(app, "export-consumer", dependency)
 shutil.copyfile(sdk / "Cargo.lock", app / "Cargo.lock")
 smoke = Path(__file__).resolve().parent / "smoke"
 for source in ("main.rs", "turn_handle.rs", "typed_output.rs"):
@@ -92,8 +98,8 @@ def sandbox_profile(runtime=False):
     return ["sandbox-exec", "-p", policy]
 
 
-def cargo(command, *argv, capture=False):
-    return subprocess.run([*sandbox_profile(), "cargo", command, *flags, *argv], cwd=app,
+def cargo(command, *argv, cwd=app, capture=False):
+    return subprocess.run([*sandbox_profile(), "cargo", command, *flags, *argv], cwd=cwd,
                           env=env, check=True, stdout=subprocess.PIPE if capture else None)
 
 cargo("metadata", "--format-version", "1", capture=True)
@@ -117,10 +123,30 @@ if node is None:
 # compiled consumer by absolute paths.
 runtime_env = dict(env, PATH=str(directory / "empty-bin"))
 (directory / "empty-bin").mkdir()
-runtime_command = [
-    *sandbox_profile(runtime=True), node, "run.mjs", directory / "target/debug" / exe,
-]
-# sandbox-exec itself must also be locatable after PATH is isolated.
-if sys.platform == "darwin":
-    runtime_command[0] = "/usr/bin/sandbox-exec"
+runtime_sandbox = sandbox_profile(runtime=True)
+if runtime_sandbox:
+    runtime_sandbox[0] = "/usr/bin/sandbox-exec"
+runtime_command = [*runtime_sandbox, node, "run.mjs", directory / "target/debug" / exe]
 subprocess.run(runtime_command, cwd=app, env=runtime_env, check=True)
+
+# A second Cargo project keeps its features independent of the default consumer.
+custom = directory / "custom-consumer"
+(custom / "src/bin").mkdir(parents=True)
+write_consumer_manifest(custom, "custom-consumer", dependency + ", default-features = false")
+shutil.copyfile(sdk / "Cargo.lock", custom / "Cargo.lock")
+shutil.copyfile(smoke / "custom_model.rs", custom / "src/main.rs")
+shutil.copyfile(smoke / "turn_handle.rs", custom / "src/turn_handle.rs")
+shutil.copyfile(sdk / "src/crates/runtime/examples/sdk_minimal.rs", custom / "src/bin/host.rs")
+cargo("metadata", "--format-version", "1", cwd=custom, capture=True)
+graph = cargo("tree", "--locked", "--edges", "normal", "--prefix", "none",
+              "--format", "{p}", cwd=custom, capture=True).stdout.decode()
+names = {line.split()[0] for line in graph.splitlines()}
+unexpected = names.intersection({"obf-agent-providers", "reqwest", "rustls", "tokio-tungstenite"})
+if unexpected:
+    raise ValueError(f"custom model pulls built-in model transport dependencies: {sorted(unexpected)}")
+cargo("build", "--locked", "--bins", cwd=custom)
+for binary in ("custom-consumer", "host"):
+    executable = directory / "target/debug" / (binary + (".exe" if os.name == "nt" else ""))
+    subprocess.run([*runtime_sandbox, executable], cwd=custom, env=runtime_env, check=True)
+print("Packaged custom model and host consumers: PASS" if args.registry
+      else "Custom model and host consumers: PASS")

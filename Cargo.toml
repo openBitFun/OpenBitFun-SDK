@@ -1,5 +1,5 @@
 [workspace]
-"members" = ["src/crates/contracts/core-types", "src/crates/contracts/events", "src/crates/contracts/permission-contracts", "src/crates/contracts/runtime-ports", "src/crates/execution/agent-runtime", "src/crates/execution/agent-stream", "src/crates/execution/runtime-services", "src/crates/execution/tool-contracts", "src/crates/execution/tool-execution", "src/crates/adapters/ai-adapters", "src/crates/services/services-core", "src/crates/assembly/agent", "src/crates/interfaces/sdk-host"]
+members = ["src/crates/core", "src/crates/providers", "src/crates/runtime", "src/crates/interfaces/sdk-host"]
 "resolver" = "2"
 
 [workspace.package]
@@ -26,8 +26,6 @@
 "undocumented_unsafe_blocks" = "warn"
 
 [workspace.dependencies]
-"aes-gcm" = "0.10"
-"anydoc" = "=0.2.4"
 "anyhow" = "1.0"
 "async-trait" = "0.1.89"
 "axum" = { "version" = "0.8", "features" = ["json"] }
@@ -35,33 +33,23 @@
 "cap-std" = "4.0.3"
 "chrono" = { "version" = "0.4", "default-features" = false, "features" = ["serde", "clock", "std"] }
 "chrono-tz" = "0.10.4"
-"csv" = "1.4"
 "dashmap" = "6"
 "dunce" = "1"
-"encoding_rs" = "0.8.35"
 "eventsource-stream" = "0.2.3"
 "filetime" = "0.2"
-"flate2" = "1.0"
 "fs2" = "0.4"
 "futures" = { "version" = "0.3.31", "default-features" = false, "features" = ["std"] }
 "futures-util" = "0.3.31"
 "git2" = { "version" = "0.21", "default-features" = false, "features" = ["vendored-libgit2"] }
-"globset" = "0.4"
-"grep-regex" = "0.1"
-"grep-searcher" = "0.1"
 "hex" = "0.4"
-"ignore" = "0.4"
 "image" = { "version" = "0.25", "default-features" = false }
 "indexmap" = "2"
 "jsonrepair-rs" = { "version" = "0.2.7", "default-features" = false }
 "jsonschema" = { "version" = "0.64", "default-features" = false }
 "libc" = "0.2"
 "log" = "0.4"
-"pdf-inspector" = { "version" = "1.17.0", "default-features" = false }
-"rand" = "0.8"
 "regex" = "1"
 "reqwest" = { "version" = "0.13.4", "default-features" = false }
-"roxmltree" = { "version" = "0.21.1", "default-features" = false }
 "rustls" = { "version" = "0.23", "default-features" = false }
 "schemars" = { "version" = "1.2.2", "default-features" = false, "features" = ["std"] }
 "serde" = { "version" = "1.0", "features" = ["derive"] }
@@ -69,7 +57,6 @@
 "serde_yaml" = "0.9"
 "sha2" = "0.10"
 "similar" = "2.5"
-"tar" = "0.4"
 "tempfile" = "3"
 "thiserror" = "2"
 "tokenizers" = { "version" = "0.22.2", "default-features" = false }
@@ -81,9 +68,4 @@
 "ts-rs" = { "version" = "12", "features" = ["serde-json-impl", "no-serde-warnings"] }
 "urlencoding" = "2.1"
 "uuid" = { "version" = "1.0", "features" = ["v4", "serde"] }
-"vte" = "0.15.0"
-"which" = "8.0"
-"win32job" = "2.0"
 "windows" = "0.61"
-"zip" = { "version" = "4.6", "default-features" = false, "features" = ["deflate"] }
-

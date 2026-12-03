@@ -2,7 +2,7 @@ mod turn_handle;
 mod typed_output;
 
 use anyhow::{ensure, Context, Result};
-use openbitfun_agent::{
+use obf_agent_runtime::{
     AIConfig, Agent, AgentBuilder, CancellationToken, ModelMessage, ModelProvider, ModelStream,
     PermissionReply, Tool, ToolDefinition, ToolOutcome, TurnEvent, TurnOutcome, UnifiedResponse,
 };
@@ -101,8 +101,8 @@ async fn main() -> Result<()> {
             .await;
         ensure!(
             matches!(unsupported.outcome, TurnOutcome::Failed(e) if matches!(
-                e.downcast_ref::<openbitfun_agent::StructuredOutputError>(),
-                Some(openbitfun_agent::StructuredOutputError::UnsupportedProvider)
+                e.downcast_ref::<obf_agent_runtime::StructuredOutputError>(),
+                Some(obf_agent_runtime::StructuredOutputError::UnsupportedProvider)
             ))
         );
         ensure!(session.run("hello", CancellationToken::new()).await? == "injected reply");
@@ -175,8 +175,8 @@ async fn main() -> Result<()> {
                 result
                     .err()
                     .as_ref()
-                    .and_then(|e| e.downcast_ref::<openbitfun_agent::SessionWriteLockError>()),
-                Some(openbitfun_agent::SessionWriteLockError::InUse)
+                    .and_then(|e| e.downcast_ref::<obf_agent_runtime::SessionWriteLockError>()),
+                Some(obf_agent_runtime::SessionWriteLockError::InUse)
             ),
             "expected a writer conflict"
         );

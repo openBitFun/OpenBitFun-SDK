@@ -1,6 +1,6 @@
 //! Exercise the public structured-output contract from a packaged SDK.
 use anyhow::{bail, ensure, Context, Result};
-use openbitfun_agent::{
+use obf_agent_runtime::{
     CancellationToken, PermissionReply, Session, StructuredOutputError, TurnEvent, TurnOutcome,
 };
 use schemars::{JsonSchema, Schema, SchemaGenerator};
@@ -63,7 +63,7 @@ pub async fn exercise(session: &Session, workspace: &Path, request: &Value) -> R
     let cancel = CancellationToken::new();
     if request["mode"] == "typed-parity" {
         let prompt = request["prompt"].as_str().context("prompt")?;
-        let options = openbitfun_agent::TypedTurnOptions {
+        let options = obf_agent_runtime::TypedTurnOptions {
             max_output_retries: serde_json::from_value(request["retries"].clone())?,
         };
         let mut handle = session
@@ -183,7 +183,7 @@ pub async fn exercise(session: &Session, workspace: &Path, request: &Value) -> R
             .start_typed_turn_with_options::<Report>(
                 "typed-batch",
                 cancel,
-                openbitfun_agent::TypedTurnOptions {
+                obf_agent_runtime::TypedTurnOptions {
                     max_output_retries: u32::from(cut == Some("saved")),
                 },
             )

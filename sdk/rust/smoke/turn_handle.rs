@@ -1,7 +1,7 @@
 //! Exercise handle ownership and backpressure from an independently installed application.
 use super::TicketArgs;
 use anyhow::{ensure, Context, Result};
-use openbitfun_agent::{
+use obf_agent_runtime::{
     Agent, AgentBuilder, CancellationToken, ModelMessage, ModelProvider, ModelStream,
     PermissionReply, PermissionRequest, ReasoningContentKind, Session, SessionWriteLockError,
     StructuredOutputProvider, Tool, ToolDefinition, TurnEvent, TurnHandle, TurnOutcome,

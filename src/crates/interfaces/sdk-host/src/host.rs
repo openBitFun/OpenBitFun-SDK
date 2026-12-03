@@ -7,8 +7,11 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
-use openbitfun_agent_runtime::permission::PERMISSION_REPLIES_AVAILABLE_CONTEXT_KEY;
-use openbitfun_agent_runtime::sdk::{
+use obf_agent_core::events::{AgenticEvent, ToolEventData};
+use obf_agent_core::types::ErrorCategory;
+use obf_agent_runtime::host::permission::PERMISSION_REPLIES_AVAILABLE_CONTEXT_KEY;
+use obf_agent_runtime::host::user_questions::USER_INPUT_AVAILABLE_CONTEXT_KEY;
+use obf_agent_runtime::host::{
     AgentDialogTurnRequest, AgentInputAttachment, AgentRuntime, AgentSessionCreateRequest,
     AgentSessionCreateResult, AgentSessionDeleteRequest, AgentSessionModelUpdateRequest,
     AgentSessionReleaseRequest, AgentSessionRestoreRequest, AgentSessionWorkspaceRequest,
@@ -18,9 +21,6 @@ use openbitfun_agent_runtime::sdk::{
     PermissionRequestEvent, PermissionRequestSourceKind, PortError, PortErrorKind, RuntimeError,
     TurnTokenUsage, AUTO_APPROVE_ASK_CONTEXT_KEY,
 };
-use openbitfun_agent_runtime::user_questions::USER_INPUT_AVAILABLE_CONTEXT_KEY;
-use openbitfun_core_types::ErrorCategory;
-use openbitfun_events::{AgenticEvent, ToolEventData};
 use tokio::sync::{mpsc, oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
@@ -250,7 +250,7 @@ impl SessionLease {
     }
 }
 
-use openbitfun_agent_runtime::structured_output::OutputSchema;
+use obf_agent_runtime::host::structured_output::OutputSchema;
 
 struct SubmittedQuery {
     outcome: DialogSubmitOutcome,
@@ -930,7 +930,7 @@ impl SdkHostConnection {
         .await;
         match result {
             Ok(Ok(_))
-            | Ok(Err(RuntimeError::Port(openbitfun_runtime_ports::PortError {
+            | Ok(Err(RuntimeError::Port(obf_agent_core::ports::PortError {
                 kind: PortErrorKind::NotFound,
                 ..
             }))) => true,
@@ -1245,7 +1245,7 @@ impl SdkHostConnection {
         lease: &SessionLease,
     ) -> Result<SubmittedQuery, RuntimeError> {
         let invalid = |msg| {
-            RuntimeError::from(openbitfun_runtime_ports::PortError::new(
+            RuntimeError::from(obf_agent_core::ports::PortError::new(
                 PortErrorKind::OutcomeUnknown,
                 msg,
             ))
@@ -1291,7 +1291,7 @@ impl SdkHostConnection {
         let result = self
             .inner
             .runtime
-            .recover_interrupted_turn(openbitfun_runtime_ports::AgentDialogTurnRecoveryRequest {
+            .recover_interrupted_turn(obf_agent_core::ports::AgentDialogTurnRecoveryRequest {
                 session_id: r.session_id,
                 turn_id: r.turn_id,
                 execution_generation: r.execution_generation,
@@ -1574,13 +1574,13 @@ impl SdkHostConnection {
         );
         if retries > 0 {
             submission_metadata.insert(
-                openbitfun_runtime_ports::OUTPUT_RETRIES_CONTEXT_KEY.into(),
+                obf_agent_core::ports::OUTPUT_RETRIES_CONTEXT_KEY.into(),
                 retries.into(),
             );
         }
         if params.output_schema.is_none() {
             submission_metadata.insert(
-                openbitfun_runtime_ports::CONTINUE_PARTIAL_TEXT_KEY.into(),
+                obf_agent_core::ports::CONTINUE_PARTIAL_TEXT_KEY.into(),
                 true.into(),
             );
         }
@@ -1589,7 +1589,7 @@ impl SdkHostConnection {
                 || self.inner.runtime.supports_structured_tool_recovery())
         {
             submission_metadata.insert(
-                openbitfun_runtime_ports::NATIVE_TOOL_RECOVERY_KEY.into(),
+                obf_agent_core::ports::NATIVE_TOOL_RECOVERY_KEY.into(),
                 true.into(),
             );
         }
@@ -2418,7 +2418,7 @@ impl SdkHostConnection {
             .get(session_id)
             .cloned()
             .ok_or_else(|| {
-                openbitfun_runtime_ports::PortError::new(
+                obf_agent_core::ports::PortError::new(
                     PortErrorKind::NotAvailable,
                     "sessionId must be created or resumed on this SDK Host connection before starting a Query",
                 )
@@ -2433,7 +2433,7 @@ impl SdkHostConnection {
         cwd: Option<&str>,
         session_budget: OwnedSemaphorePermit,
         lifetime: SessionLifetime,
-    ) -> Result<openbitfun_agent_runtime::sdk::AgentSessionCreateResult, RuntimeError> {
+    ) -> Result<obf_agent_runtime::host::AgentSessionCreateResult, RuntimeError> {
         let workspace = match cwd {
             Some(cwd) => self.inner.workspaces.workspace_for_cwd(cwd).await?,
             None => self.inner.workspaces.default_workspace().clone(),
@@ -2459,7 +2459,7 @@ impl SdkHostConnection {
         let (result_tx, result_rx) = oneshot::channel();
         let mut connection_state = state.lock().await;
         if connection_state.shutting_down {
-            return Err(openbitfun_runtime_ports::PortError::new(
+            return Err(obf_agent_core::ports::PortError::new(
                 PortErrorKind::Cancelled,
                 "SDK Host connection is shutting down",
             )
@@ -2518,7 +2518,7 @@ impl SdkHostConnection {
             });
         drop(connection_state);
         result_rx.await.map_err(|_| {
-            RuntimeError::from(openbitfun_runtime_ports::PortError::new(
+            RuntimeError::from(obf_agent_core::ports::PortError::new(
                 PortErrorKind::Backend,
                 "SDK Host Session creation task ended without a result",
             ))
@@ -3626,10 +3626,10 @@ fn query_error_from_failure(
     correlation_id: &str,
     message: &str,
     category: Option<&ErrorCategory>,
-    detail: Option<&openbitfun_core_types::AiErrorDetail>,
+    detail: Option<&obf_agent_core::types::AiErrorDetail>,
 ) -> QueryResultError {
     if detail.and_then(|d| d.recovery_constraint.as_deref())
-        == Some(openbitfun_core_types::errors::OUTCOME_UNKNOWN_CONSTRAINT)
+        == Some(obf_agent_core::types::errors::OUTCOME_UNKNOWN_CONSTRAINT)
     {
         return unknown_query_outcome(correlation_id, message);
     }
@@ -3768,7 +3768,7 @@ mod runtime_error_tests {
         QueryOutputAttempt,
     };
     use crate::protocol::{ErrorCode, RecoveryAction};
-    use openbitfun_agent_runtime::sdk::{PortError, PortErrorKind, RuntimeError};
+    use obf_agent_runtime::host::{PortError, PortErrorKind, RuntimeError};
 
     #[test]
     fn local_image_input_accepts_supported_paths_and_rejects_urls() {

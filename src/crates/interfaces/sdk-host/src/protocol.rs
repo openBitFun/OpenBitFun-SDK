@@ -1,7 +1,7 @@
 //! Versioned JSON-RPC contracts for the local SDK Host.
 
-use openbitfun_core_types::SessionExecutionTarget;
-use openbitfun_runtime_ports::AgentSessionCreateResult;
+use obf_agent_core::ports::AgentSessionCreateResult;
+use obf_agent_core::types::SessionExecutionTarget;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -541,7 +541,7 @@ pub struct NativeToolRecovery {
     pub awaiting_approval: Vec<InterruptedToolCall>,
 }
 
-impl From<InterruptedToolCall> for openbitfun_runtime_ports::InterruptedCall {
+impl From<InterruptedToolCall> for obf_agent_core::ports::InterruptedCall {
     fn from(call: InterruptedToolCall) -> Self {
         Self {
             session_id: call.session_id,
@@ -554,8 +554,8 @@ impl From<InterruptedToolCall> for openbitfun_runtime_ports::InterruptedCall {
     }
 }
 
-impl From<openbitfun_runtime_ports::InterruptedCall> for InterruptedToolCall {
-    fn from(call: openbitfun_runtime_ports::InterruptedCall) -> Self {
+impl From<obf_agent_core::ports::InterruptedCall> for InterruptedToolCall {
+    fn from(call: obf_agent_core::ports::InterruptedCall) -> Self {
         Self {
             session_id: call.session_id,
             turn_id: call.turn_id,
@@ -566,7 +566,7 @@ impl From<openbitfun_runtime_ports::InterruptedCall> for InterruptedToolCall {
         }
     }
 }
-impl From<ReconcileToolResult> for openbitfun_runtime_ports::ToolReconciliation {
+impl From<ReconcileToolResult> for obf_agent_core::ports::ToolReconciliation {
     fn from(input: ReconcileToolResult) -> Self {
         Self {
             call: input.call.into(),
@@ -576,8 +576,8 @@ impl From<ReconcileToolResult> for openbitfun_runtime_ports::ToolReconciliation 
     }
 }
 
-impl From<openbitfun_runtime_ports::NativeToolRecovery> for NativeToolRecovery {
-    fn from(state: openbitfun_runtime_ports::NativeToolRecovery) -> Self {
+impl From<obf_agent_core::ports::NativeToolRecovery> for NativeToolRecovery {
+    fn from(state: obf_agent_core::ports::NativeToolRecovery) -> Self {
         let round = state.round;
         Self {
             session_id: round.session_id,
@@ -887,8 +887,8 @@ fn empty_object() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::{SessionCreateResult, SessionLifetime};
-    use openbitfun_core_types::SessionExecutionTarget;
-    use openbitfun_runtime_ports::AgentSessionCreateResult;
+    use obf_agent_core::ports::AgentSessionCreateResult;
+    use obf_agent_core::types::SessionExecutionTarget;
 
     #[test]
     fn session_create_result_preserves_runtime_placement_facts() {
