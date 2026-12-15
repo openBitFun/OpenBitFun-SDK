@@ -49,3 +49,17 @@ pnpm --dir sdk/typescript smoke:consumer
 ```
 
 The staged executable stays in the ignored local build output. The packaged-consumer test installs the tarball into a temporary application and starts its bundled Host. The TypeScript package remains private.
+
+## Sync with the product checkout
+
+Run these commands from the SDK root with OpenBitFun checked out at `../OpenBitFun`. Pass `--product PATH` for another location or `--offline` to use the local Cargo cache.
+
+```sh
+python3 tools/sync.py status
+python3 tools/sync.py from-product --dry-run
+python3 tools/sync.py from-product
+```
+
+`from-product` merges committed product changes since [the last sync](tools/product-revision) into the SDK working tree. The three Rust crates and their license come from `third_party/agent-sdk`. The TypeScript SDK, shared transport, Rust smoke tests, verification script and Cargo configuration use the same paths in both repositories. Each repository keeps its own Host, Rust exporter and Rust SDK README.
+
+To send SDK working-tree changes back, review `python3 tools/sync.py to-product --dry-run` before running `python3 tools/sync.py to-product`. The root Cargo files are derived from the embedded workspace and the private SDK Host. Make shared workspace dependency changes in the product's embedded workspace. Neither direction stages or commits changes.

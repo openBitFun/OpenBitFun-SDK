@@ -1,6 +1,5 @@
-"""Exercise the two-checkout workflow with the real exporter and local Git commits."""
+"""Exercise the two-checkout workflow with an embedded Rust workspace and local Git commits."""
 import json
-import runpy
 import subprocess
 import sys
 import tempfile
@@ -45,33 +44,101 @@ class SyncTest(unittest.TestCase):
             self.cmd(repo, "git", "config", "user.name", "Sync Test")
             self.cmd(repo, "git", "config", "user.email", "sync@example.invalid")
         self.put(self.sdk, "tools/sync.py", (ROOT / "tools/sync.py").read_text())
+        self.host = Path("src/crates/interfaces/sdk-host")
+        self.put(self.sdk, self.host / "Cargo.toml", """
+[package]
+name = "openbitfun-sdk-host"
+version.workspace = true
+edition = "2021"
+[dependencies]
+runtime = { path = "../../runtime" }
+""")
+        self.put(self.sdk, self.host / "src/lib.rs", "// SDK Host")
+        self.put(self.sdk, "sdk/rust/export.py", "# standalone exporter")
         self.commit(self.sdk)
-        script = self.put(self.product, "sdk/rust/export.py", (ROOT / "sdk/rust/export.py").read_text())
-        export = runpy.run_path(str(script))
-        members = [*export["MEMBERS"], "interfaces/sdk-host"]
-        self.put(self.product, "Cargo.toml", """
+        self.vendor = self.product / "third_party/agent-sdk"
+        members = ["src/crates/core", "src/crates/providers", "src/crates/runtime"]
+        self.put(self.vendor, "Cargo.toml", """
 [workspace]
 members = MEMBERS
 resolver = "2"
 [workspace.package]
 version = "1.0.0"
-[workspace.dependencies]
-[workspace.lints.rust]
-""".replace("MEMBERS", json.dumps(["src/crates/" + name for name in members])))
+""".replace("MEMBERS", json.dumps(members)))
         for name in members:
-            crate = Path("src/crates") / name
-            self.put(self.product, crate / "Cargo.toml",
+            crate = Path(name)
+            self.put(self.vendor, crate / "Cargo.toml",
                      f'[package]\nname = "{crate.name}"\nversion.workspace = true\nedition = "2021"\n')
-            self.put(self.product, crate / "src/lib.rs", "")
-        for name in [*export["RESOURCES"], ".cargo/config.toml",
+            self.put(self.vendor, crate / "src/lib.rs", "")
+        self.put(self.vendor, "LICENSE", "SDK license")
+        self.put(self.vendor, "SDK_REVISION", "product-owned metadata")
+        self.put(self.product, "LICENSE", "product license")
+        self.put(self.product, self.host / "src/lib.rs", "// product Host")
+        self.put(self.product, "sdk/rust/export.py", 'raise RuntimeError("product only")')
+        for name in [".cargo/config.toml", "sdk/rust/smoke/main.rs", "sdk/rust/verify.py",
                      "src/crates/adapters/transport/typescript/src/index.ts"]:
             self.put(self.product, name, "")
         self.shared = "sdk/typescript/src/example.ts"
         self.put(self.product, self.shared, "one\ntwo\nthree\nfour\nfive\n")
-        self.cmd(self.product, "cargo", "generate-lockfile", "--offline")
+        self.cmd(self.vendor, "cargo", "generate-lockfile", "--offline")
         self.commit(self.product)
         self.sync("init")
         self.commit(self.sdk)
+
+    def test_embedded_workspace(self):
+        self.assertIn("src/crates/interfaces/sdk-host", (self.sdk / "Cargo.toml").read_text())
+        self.assertIn("openbitfun-sdk-host", (self.sdk / "Cargo.lock").read_text())
+        self.cmd(self.sdk, "cargo", "metadata", "--offline", "--locked", "--format-version", "1")
+        self.assertEqual((self.sdk / "LICENSE").read_text(), "SDK license")
+        self.assertFalse((self.sdk / "SDK_REVISION").exists())
+        self.assertEqual((self.sdk / self.host / "src/lib.rs").read_text(), "// SDK Host")
+        self.assertEqual((self.sdk / "sdk/rust/export.py").read_text(), "# standalone exporter")
+
+        path = Path("src/crates/runtime/src/lib.rs")
+        self.put(self.vendor, path, "// committed")
+        self.put(self.product, "sdk/rust/smoke/main.rs", "// smoke")
+        self.commit(self.product)
+        self.put(self.vendor, path, "// local")
+        self.sync("from-product")
+        self.assertEqual((self.sdk / path).read_text(), "// committed")
+        self.assertEqual((self.sdk / "sdk/rust/smoke/main.rs").read_text(), "// smoke")
+        self.assertIn("0 differing paths", self.sync("status"))
+
+        self.put(self.sdk, path, "// SDK change")
+        self.put(self.sdk, "LICENSE", "updated license")
+        new = Path("src/crates/providers/src/new.rs")
+        self.put(self.sdk, new, "// new")
+        self.assertIn("uncommitted changes", self.sync("to-product", fails=True))
+        self.assertFalse((self.vendor / new).exists())
+        target = self.vendor / path
+        self.cmd(self.product, "git", "add", target)
+        self.cmd(self.product, "git", "restore", "--source=HEAD", "--worktree", target)
+        self.assertIn("uncommitted changes", self.sync("to-product", fails=True))
+        self.cmd(self.product, "git", "restore", "--staged", target)
+        self.sync("to-product", "--dry-run")
+        self.assertFalse((self.vendor / new).exists())
+        self.sync("to-product")
+        self.assertEqual(target.read_text(), "// SDK change")
+        self.assertEqual((self.vendor / new).read_text(), "// new")
+        self.assertFalse((self.product / new).exists())
+        self.assertEqual((self.vendor / "LICENSE").read_text(), "updated license")
+        self.assertEqual((self.product / "LICENSE").read_text(), "product license")
+        self.assertEqual((self.product / self.host / "src/lib.rs").read_text(), "// product Host")
+        self.assertNotIn("sdk-host", (self.vendor / "Cargo.toml").read_text())
+        self.commit(self.product)
+        self.sync("from-product")
+        self.assertIn("0 differing paths", self.sync("status"))
+
+    def test_workspace_update_keeps_private_host(self):
+        manifest = self.vendor / "Cargo.toml"
+        manifest.write_text(manifest.read_text().replace("1.0.0", "1.1.0"))
+        self.cmd(self.vendor, "cargo", "generate-lockfile", "--offline")
+        self.commit(self.product)
+        self.sync("from-product")
+        self.assertIn('version = "1.1.0"', (self.sdk / "Cargo.toml").read_text())
+        self.assertIn("openbitfun-sdk-host", (self.sdk / "Cargo.lock").read_text())
+        self.cmd(self.sdk, "cargo", "metadata", "--offline", "--locked", "--format-version", "1")
+        self.assertIn("0 differing paths", self.sync("status"))
 
     def test_round_trip_and_conflicts(self):
         anchor = self.sdk / "tools/product-revision"

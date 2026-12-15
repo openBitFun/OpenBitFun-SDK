@@ -2,10 +2,10 @@
 import argparse
 from functools import partial
 import io
+import json
 import os
 from pathlib import Path
-import runpy
-import shutil
+import re
 import stat
 import subprocess
 import sys
@@ -13,20 +13,35 @@ import tarfile
 import tempfile
 from typing import NamedTuple
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    import tomli as tomllib
+
 run = partial(subprocess.run, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 SDK = Path(__file__).resolve().parents[1]
 ANCHOR = Path("tools/product-revision")
 GENERATED = {Path("Cargo.toml"), Path("Cargo.lock")}
-EXTRA = [".cargo/config.toml", "sdk/rust", "sdk/typescript",
-         "src/crates/adapters/transport/typescript"]
-EXPORTER = Path("sdk/rust/export.py")
-CRATE_PARTS = ("Cargo.toml", "README.md", "build.rs", "src", "examples", "tests", "benches")
+VENDOR = Path("third_party/agent-sdk")
+HOST = Path("src/crates/interfaces/sdk-host")
+CRATES = [Path("src/crates") / name for name in ("core", "providers", "runtime")]
+# Each checkout owns its Host, Rust export script and checkout-specific README.
+SHARED = [Path(name) for name in (".cargo/config.toml", "sdk/rust/smoke", "sdk/rust/verify.py",
+                                  "sdk/typescript", "src/crates/adapters/transport/typescript")]
+EMBEDDED = [*CRATES, Path("LICENSE")]
+SCOPES = [*EMBEDDED, *SHARED]
+
+
+def product_path(path):
+    if any(path.is_relative_to(root) for root in EMBEDDED):
+        return VENDOR / path
+    return path
 
 
 def git(root, *args, **kwargs):
     return run(["git", "-C", str(root), *map(str, args)],
-                          stdout=subprocess.PIPE, check=True, **kwargs).stdout
+               stdout=subprocess.PIPE, check=True, **kwargs).stdout
 
 
 class File(NamedTuple):
@@ -63,50 +78,64 @@ def write(root, path, file):
     dest.chmod(0o755 if file.executable else 0o644)
 
 
-def projection(product, revision, temp, offline):
-    """Reconstruct the product's own Rust export from committed inputs only."""
-    source, output = temp / "source", temp / "export"
-    output.mkdir(parents=True)
-    write(source, EXPORTER, File(git(product, "show", f"{revision}:{EXPORTER.as_posix()}")))
-    exporter = runpy.run_path(str(source / EXPORTER))
-    members = exporter["MEMBERS"]
-    if "interfaces/sdk-host" not in members:
-        members.append("interfaces/sdk-host")
-    crates = [Path("src/crates") / member for member in members]
-    resources = list(map(Path, exporter["RESOURCES"]))
-    scopes = [*map(Path, EXTRA), *resources,
-              *(crate / part for crate in crates for part in CRATE_PARTS)]
-    # Match the committed tree, including fixtures. Never consult generated
-    # bindings, binaries or the product's uncommitted working files.
-    archive = git(product, "archive", "--format=tar", revision, "--",
-                  "Cargo.toml", "Cargo.lock", *crates, *resources, *EXTRA)
+def archive_files(repo, revision, paths):
+    archive = git(repo, "archive", "--format=tar", revision, "--", *paths)
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         for entry in tar:
             if entry.isdir():
                 continue
             if not entry.isfile():
                 raise ValueError(f"unsupported Git entry: {entry.name}")
-            write(source, Path(entry.name), File(tar.extractfile(entry).read(), bool(entry.mode & 0o111)))
-    exporter["export"](output, offline)
-    for item in EXTRA:
-        src, dest = source / item, output / item
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if src.is_dir():
-            shutil.copytree(src, dest)
-        else:
-            shutil.copyfile(src, dest)
-    files = {}
-    for file in output.rglob("*"):
-        if file.is_file():
-            path = file.relative_to(output)
-            original = source / path
-            files[path] = File(file.read_bytes(), bool(original.stat().st_mode & 0o111))
-    return files, scopes
+            yield Path(entry.name), File(tar.extractfile(entry).read(), bool(entry.mode & 0o111))
 
 
-def work_paths(root, scopes):
+def include_host(files, temp, offline):
+    """Resolve the private SDK Host against the embedded workspace in isolation."""
+    manifest, lock = Path("Cargo.toml"), Path("Cargo.lock")
+    text = files[manifest].data.decode()
+    workspace = tomllib.loads(text)
+    members = workspace["workspace"]["members"]
+    if set(members) != {crate.as_posix() for crate in CRATES}:
+        raise ValueError(f"review embedded SDK workspace members: {members}")
+    members.append(HOST.as_posix())
+    # Preserve dependency formatting and comments outside the members array.
+    text = re.sub(r'(?m)^(\s*"?members"?\s*=\s*)\[[^\]]*\]',
+                  lambda match: match[1] + json.dumps(members), text, count=1)
+    if tomllib.loads(text) != workspace:
+        raise ValueError("cannot add the SDK Host to the embedded workspace")
+    files[manifest] = File(text.encode())
+    for path, file in files.items():
+        write(temp, path, file)
+    for path, file in archive_files(SDK, "HEAD", [HOST]):
+        write(temp, path, file)
+    command = ["cargo", "metadata", "--format-version", "1"]
+    if offline:
+        command.append("--offline")
+    run(command, cwd=temp, check=True, stdout=subprocess.DEVNULL)
+    # Adding the Host must not silently re-resolve shared dependencies.
+    resolved = read(temp, lock)
+    original = tomllib.loads(files[lock].data.decode())["package"]
+    packages = tomllib.loads(resolved.data.decode())["package"]
+    if [p for p in packages if p["name"] != "openbitfun-sdk-host"] != original:
+        raise ValueError("SDK Host changes the embedded Cargo.lock dependency graph")
+    files[lock] = resolved
+
+
+def projection(product, revision, temp, offline):
+    """Read committed SDK sources only. Never run the product's exporter."""
+    tree = f"{revision}:{VENDOR.as_posix()}"
+    files = dict(archive_files(product, tree, [*EMBEDDED, *GENERATED]))
+    # An empty checkout can bootstrap the three libraries without a private Host.
+    if run(["git", "-C", SDK, "cat-file", "-e", f"HEAD:{HOST.as_posix()}/Cargo.toml"],
+           stderr=subprocess.DEVNULL).returncode == 0:
+        include_host(files, temp, offline)
+    files.update(archive_files(product, revision, SHARED))
+    return files
+
+
+def work_paths(root):
     paths = git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z",
-                "--", *scopes).split(b"\0")
+                "--", *SCOPES).split(b"\0")
     return {Path(os.fsdecode(p)) for p in paths if p}
 
 
@@ -172,12 +201,11 @@ def synchronize(args, temp):
             raise ValueError("product HEAD does not descend from the baseline; inspect status before using --allow-rebased")
         if ancestry.returncode not in (0, 1):
             raise ValueError("baseline commit unavailable; fetch the recorded product revision first")
-    upstream, scopes = projection(product, head, temp / "head", args.offline)
+    upstream = projection(product, head, temp / "head", args.offline)
     if previous == head:
         base = upstream
     elif previous:
-        base, old_scopes = projection(product, previous, temp / "base", args.offline)
-        scopes = list(dict.fromkeys(scopes + old_scopes))
+        base = projection(product, previous, temp / "base", args.offline)
     else:
         base = {}
     reverse = args.action == "to-product"
@@ -191,7 +219,7 @@ def synchronize(args, temp):
     accepted = set(args.resolved)
     used = set()
     changes, conflicts, differences = {}, [], 0
-    for path in sorted(set(base) | set(upstream) | work_paths(SDK, scopes)):
+    for path in sorted(set(base) | set(upstream) | work_paths(SDK)):
         old, new, local = base.get(path), upstream.get(path), read(SDK, path)
         if old == new == local:
             continue
@@ -207,11 +235,14 @@ def synchronize(args, temp):
         try:
             if path in GENERATED and local not in (old, new):
                 raise ValueError("derived Cargo file; edit the product workspace dependencies and regenerate")
+            target = product_path(path) if reverse else path
             if reverse:
-                current = read(product, path) if path not in GENERATED else local
-                if path in GENERATED or current == local:
+                if path in GENERATED:
                     continue
-                if current != old or path in staged:
+                current = read(product, target)
+                if current == local:
+                    continue
+                if current != old or target in staged:
                     raise ValueError("destination has uncommitted changes")
                 proposed = local
             else:
@@ -224,7 +255,7 @@ def synchronize(args, temp):
                     proposed = current
                     used.add(path)
             if current != proposed:
-                changes[path] = (current, proposed)
+                changes[target] = (current, proposed)
             if args.action == "status" or args.dry_run:
                 print(f"{state:15} {path}")
         except ValueError as error:
