@@ -194,7 +194,9 @@ pub enum PermissionWaitOutcome {
 #[derive(Debug)]
 pub struct PendingPermissionReceiver {
     request_id: String,
-    receiver: oneshot::Receiver<PermissionWaitOutcome>,
+    receiver: Option<oneshot::Receiver<PermissionWaitOutcome>>,
+    manager: PermissionRequestManager,
+    settled: bool,
 }
 
 /// Monotonic snapshot used by reconnecting product surfaces to reconcile
@@ -212,12 +214,31 @@ impl PendingPermissionReceiver {
         &self.request_id
     }
 
-    pub async fn wait(self) -> PermissionWaitOutcome {
-        self.receiver
-            .await
-            .unwrap_or_else(|_| PermissionWaitOutcome::Cancelled {
+    pub async fn wait(mut self) -> PermissionWaitOutcome {
+        let outcome = match self.receiver.take() {
+            Some(receiver) => {
+                receiver
+                    .await
+                    .unwrap_or_else(|_| PermissionWaitOutcome::Cancelled {
+                        reason: "Permission request channel closed".to_string(),
+                    })
+            }
+            None => PermissionWaitOutcome::Cancelled {
                 reason: "Permission request channel closed".to_string(),
-            })
+            },
+        };
+        self.settled = true;
+        outcome
+    }
+}
+
+impl Drop for PendingPermissionReceiver {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.manager
+            .cancel_dropped_request_sync(&self.request_id, "Permission waiter dropped");
     }
 }
 
@@ -464,7 +485,9 @@ impl PermissionRequestManager {
                 );
                 receivers.push(PendingPermissionReceiver {
                     request_id: request.request_id.clone(),
-                    receiver,
+                    receiver: Some(receiver),
+                    manager: self.clone(),
+                    settled: false,
                 });
             }
             self.snapshot_revision.fetch_add(1, Ordering::Release);
@@ -769,8 +792,14 @@ impl PermissionRequestManager {
         reason: impl Into<String>,
     ) -> Result<Vec<String>, PermissionRequestManagerError> {
         let _operation = self.operations.lock().await;
-        let requests =
-            self.ordered_pending_requests(|pending| pending.request.session_id == session_id);
+        let requests = self.ordered_pending_requests(|pending| {
+            pending.request.session_id == session_id
+                || pending
+                    .request
+                    .delegation
+                    .as_ref()
+                    .is_some_and(|delegation| delegation.parent_session_id == session_id)
+        });
         let request_ids = requests
             .iter()
             .map(|request| request.request_id.clone())
@@ -779,49 +808,126 @@ impl PermissionRequestManager {
         Ok(request_ids)
     }
 
+    pub async fn cancel_turn(
+        &self,
+        session_id: &str,
+        dialog_turn_id: &str,
+        reason: impl Into<String>,
+    ) -> Result<Vec<String>, PermissionRequestManagerError> {
+        let _operation = self.operations.lock().await;
+        let requests = self.ordered_pending_requests(|pending| {
+            pending.dialog_turn_id.as_deref() == Some(dialog_turn_id)
+                && (pending.request.session_id == session_id
+                    || pending
+                        .request
+                        .delegation
+                        .as_ref()
+                        .is_some_and(|delegation| delegation.parent_session_id == session_id))
+        });
+        let request_ids = requests
+            .iter()
+            .map(|request| request.request_id.clone())
+            .collect();
+        self.cancel_requests(requests, reason.into()).await?;
+        Ok(request_ids)
+    }
+
+    /// Synchronously retires a pending request when its `PendingPermissionReceiver`
+    /// is dropped without resolving (e.g. task abort, `tokio::select!` timeout, or
+    /// dropped future), and best-effort records a `Cancelled` audit entry.
+    fn cancel_dropped_request_sync(&self, request_id: &str, reason: &str) {
+        let removed_request = {
+            let _snapshot_write = self
+                .snapshot_barrier
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some((_, pending)) = self.pending.remove(request_id) else {
+                return;
+            };
+            self.snapshot_revision.fetch_add(1, Ordering::Release);
+            let _ = pending.sender.send(PermissionWaitOutcome::Cancelled {
+                reason: reason.to_string(),
+            });
+            if pending.interactive {
+                let _ = self.events.send(PermissionRequestEvent::Cancelled {
+                    request_id: pending.request.request_id.clone(),
+                    reason: reason.to_string(),
+                });
+            }
+            pending.request
+        };
+
+        let timestamp_ms = self.clock.now_unix_millis();
+        let audit_store = Arc::clone(&self.audit_store);
+        let reason = reason.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = audit_store
+                    .append_permission_audit(PermissionAuditRecord {
+                        audit_id: audit_id(&removed_request.request_id, "cancelled"),
+                        request: removed_request,
+                        event: PermissionAuditEvent::Cancelled { reason },
+                        timestamp_ms,
+                    })
+                    .await;
+            });
+        }
+    }
+
     async fn cancel_requests(
         &self,
         requests: Vec<PermissionRequest>,
         reason: String,
     ) -> Result<(), PermissionRequestManagerError> {
+        let mut removed_requests = Vec::with_capacity(requests.len());
+        {
+            let _snapshot_write = self
+                .snapshot_barrier
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for request in requests {
+                if let Some((_, pending)) = self.pending.remove(&request.request_id) {
+                    let _ = pending.sender.send(PermissionWaitOutcome::Cancelled {
+                        reason: reason.clone(),
+                    });
+                    if pending.interactive {
+                        let _ = self.events.send(PermissionRequestEvent::Cancelled {
+                            request_id: request.request_id.clone(),
+                            reason: reason.clone(),
+                        });
+                    }
+                    removed_requests.push(request);
+                }
+            }
+            if !removed_requests.is_empty() {
+                self.snapshot_revision.fetch_add(1, Ordering::Release);
+            }
+        }
+
+        // Persist cancellation audit records after retiring live pending state so
+        // an audit store error can never trap a cancelled permission in memory.
         let timestamp_ms = self.clock.now_unix_millis();
-        for request in &requests {
-            self.audit_store
+        let mut audit_error: Option<PermissionRequestManagerError> = None;
+        for request in removed_requests {
+            if let Err(error) = self
+                .audit_store
                 .append_permission_audit(PermissionAuditRecord {
                     audit_id: audit_id(&request.request_id, "cancelled"),
-                    request: request.clone(),
+                    request,
                     event: PermissionAuditEvent::Cancelled {
                         reason: reason.clone(),
                     },
                     timestamp_ms,
                 })
                 .await
-                .map_err(PermissionRequestManagerError::AuditStore)?;
-        }
-
-        {
-            let _snapshot_write = self
-                .snapshot_barrier
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut removed = false;
-            for request in requests {
-                if let Some((_, pending)) = self.pending.remove(&request.request_id) {
-                    removed = true;
-                    let _ = pending.sender.send(PermissionWaitOutcome::Cancelled {
-                        reason: reason.clone(),
-                    });
-                    if pending.interactive {
-                        let _ = self.events.send(PermissionRequestEvent::Cancelled {
-                            request_id: request.request_id,
-                            reason: reason.clone(),
-                        });
-                    }
+            {
+                if audit_error.is_none() {
+                    audit_error = Some(PermissionRequestManagerError::AuditStore(error));
                 }
             }
-            if removed {
-                self.snapshot_revision.fetch_add(1, Ordering::Release);
-            }
+        }
+        if let Some(error) = audit_error {
+            return Err(error);
         }
         Ok(())
     }
@@ -1082,5 +1188,98 @@ mod tests {
             Err(broadcast::error::TryRecvError::Empty)
         ));
         assert_eq!(store.audit.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn dropping_pending_permission_receiver_cancels_and_audits_the_request() {
+        let store = Arc::new(MemoryPermissionStore::default());
+        let manager =
+            PermissionRequestManager::new(store.clone(), store.clone(), Arc::new(FixedClock));
+        let mut events = manager.subscribe();
+
+        let pending = manager.register(request()).await.expect("register request");
+        let _ = events.recv().await.expect("asked event");
+        let asked_revision = manager.interactive_pending_snapshot().revision;
+        assert_eq!(manager.pending_requests().len(), 1);
+
+        drop(pending);
+
+        assert!(manager.pending_requests().is_empty());
+        assert!(manager.interactive_pending_snapshot().revision > asked_revision);
+        assert!(matches!(
+            events.recv().await.expect("cancelled event"),
+            PermissionRequestEvent::Cancelled { request_id, .. } if request_id == "request-1"
+        ));
+        tokio::task::yield_now().await;
+        assert!(store.audit.lock().unwrap().iter().any(|record| {
+            record.request.request_id == "request-1"
+                && matches!(record.event, PermissionAuditEvent::Cancelled { .. })
+        }));
+    }
+
+    #[tokio::test]
+    async fn cancel_turn_and_delegated_cancel_session_clear_matching_requests() {
+        let store = Arc::new(MemoryPermissionStore::default());
+        let manager =
+            PermissionRequestManager::new(store.clone(), store.clone(), Arc::new(FixedClock));
+
+        let turn1 = manager
+            .register_batch_for_turn(vec![request()], "turn-1")
+            .await
+            .expect("register turn-1")
+            .pop()
+            .unwrap();
+        let turn2 = manager
+            .register_batch_for_turn(
+                vec![PermissionRequest {
+                    request_id: "request-2".to_string(),
+                    ..request()
+                }],
+                "turn-2",
+            )
+            .await
+            .expect("register turn-2")
+            .pop()
+            .unwrap();
+        let delegated = manager
+            .register(PermissionRequest {
+                request_id: "request-child".to_string(),
+                session_id: "child-session".to_string(),
+                delegation: Some(obf_agent_core::ports::PermissionDelegationContext {
+                    parent_session_id: "session-1".to_string(),
+                    parent_dialog_turn_id: None,
+                    parent_tool_call_id: "spawn-1".to_string(),
+                    subagent_type: "subagent".to_string(),
+                }),
+                ..request()
+            })
+            .await
+            .expect("register delegated");
+
+        let cancelled_turn = manager
+            .cancel_turn("session-1", "turn-1", "turn stopped")
+            .await
+            .expect("cancel turn");
+        assert_eq!(cancelled_turn, vec!["request-1"]);
+        assert!(matches!(
+            turn1.wait().await,
+            PermissionWaitOutcome::Cancelled { .. }
+        ));
+        assert_eq!(manager.pending_requests().len(), 2);
+
+        let cancelled_session = manager
+            .cancel_session("session-1", "session closed")
+            .await
+            .expect("cancel session");
+        assert_eq!(cancelled_session, vec!["request-2", "request-child"]);
+        assert!(matches!(
+            turn2.wait().await,
+            PermissionWaitOutcome::Cancelled { .. }
+        ));
+        assert!(matches!(
+            delegated.wait().await,
+            PermissionWaitOutcome::Cancelled { .. }
+        ));
+        assert!(manager.pending_requests().is_empty());
     }
 }

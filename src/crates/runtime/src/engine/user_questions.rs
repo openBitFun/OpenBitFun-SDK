@@ -410,6 +410,24 @@ impl UserInputManager {
         Ok(())
     }
 
+    pub fn cancel_all_for_session(&self, session_id: &str) -> usize {
+        let mut state = lock_user_input_state(&self.state);
+        let matching_ids = state
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.controlled_by(session_id))
+            .map(|(tool_id, _)| tool_id.clone())
+            .collect::<Vec<_>>();
+        let count = matching_ids.len();
+        for tool_id in matching_ids {
+            state.pending.remove(&tool_id);
+        }
+        if count > 0 {
+            state.bump_revision();
+        }
+        count
+    }
+
     pub fn cancel(&self, tool_id: &str) -> bool {
         let removed = {
             let mut state = lock_user_input_state(&self.state);

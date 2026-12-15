@@ -70,6 +70,7 @@ fn custom_mode_defaults_generate_id_and_default_policy() {
         parsed.definition.tools,
         default_custom_agent_tools(CustomAgentKind::Mode)
     );
+    assert!(parsed.definition.tools.contains(&"view_image".to_string()));
     assert!(parsed.definition.tools.contains(&"ListModels".to_string()));
     for tool_name in ["get_goal", "create_goal", "update_goal"] {
         assert!(parsed.definition.tools.iter().any(|tool| tool == tool_name));
@@ -336,6 +337,39 @@ fn custom_agent_validation_filters_invalid_tools_and_falls_back_model() {
     );
     assert!(!report.default_mode_tools_used);
     assert!(report.writable_review_tools.is_empty());
+}
+
+#[test]
+fn custom_agent_validation_migrates_legacy_analyze_image_to_view_image() {
+    let mut definition = build_mode_definition(BuildModeDefinitionInput(
+        Some("VisionMode"),
+        Some("VisionMode"),
+        Some("Custom vision mode"),
+        Some(vec![
+            "Read".to_string(),
+            "analyze_image".to_string(),
+            "view_image".to_string(),
+        ]),
+        None,
+        Some("primary"),
+        None,
+        CustomAgentLevel::User,
+    ))
+    .expect("mode definition should be valid")
+    .definition;
+
+    let report = validate_custom_agent_definition(
+        &mut definition,
+        &Default::default(),
+        CustomAgentValidationContext {
+            valid_tools: &["Read".to_string(), "view_image".to_string()],
+            readonly_tools: &["Read".to_string(), "view_image".to_string()],
+            valid_models: &["primary".to_string()],
+        },
+    );
+
+    assert_eq!(definition.tools, ["Read", "view_image"]);
+    assert!(report.invalid_tools.is_empty());
 }
 
 #[test]

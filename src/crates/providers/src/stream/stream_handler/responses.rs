@@ -445,8 +445,6 @@ pub(crate) async fn handle_responses_events<'a>(
     expected_prompt_cache_key_hash: Option<String>,
     ambiguous_interrupt: bool,
 ) -> bool {
-    // Some providers close the stream after emitting the terminal event and may not send `[DONE]`.
-    let mut received_finish_reason = false;
     let mut received_text_delta_indices: HashSet<usize> = HashSet::new();
     let mut received_unindexed_text_delta = false;
     let mut saw_function_call = false;
@@ -464,10 +462,6 @@ pub(crate) async fn handle_responses_events<'a>(
         let sse = match next_stream_item(&mut stream, &timeout_controller).await {
             TimedStreamItem::Item(Ok(sse)) => sse,
             TimedStreamItem::End => {
-                if received_finish_reason {
-                    stats.log_summary("stream_closed_after_finish_reason");
-                    return true;
-                }
                 let error_msg = "Responses SSE stream closed before response completed";
                 stats.log_summary("stream_closed_before_completion");
                 error!("{}", error_msg);
@@ -514,7 +508,7 @@ pub(crate) async fn handle_responses_events<'a>(
         if raw == "[DONE]" {
             stats.increment("marker:done");
             stats.log_summary("done_marker_received");
-            return received_finish_reason;
+            return false;
         }
 
         let event_json: Value = match serde_json::from_str(&raw) {
@@ -731,9 +725,6 @@ pub(crate) async fn handle_responses_events<'a>(
                 }
             }
             "response.completed" => {
-                if received_finish_reason {
-                    continue;
-                }
                 let model_response_replay = completed_replay_capture(
                     event.response.as_ref(),
                     &done_items_by_output_index,
@@ -799,7 +790,6 @@ pub(crate) async fn handle_responses_events<'a>(
                     .map(serde_json::from_value::<ResponsesCompleted>)
                 {
                     Some(Ok(response)) => {
-                        received_finish_reason = true;
                         let unified_response = UnifiedResponse {
                             usage: response.usage.map(Into::into),
                             tool_call_completion: Some(responses_completed_tool_call_completion(
@@ -821,7 +811,8 @@ pub(crate) async fn handle_responses_events<'a>(
                             expected_prompt_cache_key_hash.as_deref(),
                             response_prompt_cache_key_hash.as_deref(),
                         );
-                        continue;
+                        stats.log_summary("response_completed");
+                        return true;
                     }
                     Some(Err(e)) => {
                         let error_msg =
@@ -833,7 +824,6 @@ pub(crate) async fn handle_responses_events<'a>(
                         return false;
                     }
                     None => {
-                        received_finish_reason = true;
                         let unified_response = UnifiedResponse {
                             tool_call_completion: Some(responses_completed_tool_call_completion(
                                 saw_function_call,
@@ -848,14 +838,12 @@ pub(crate) async fn handle_responses_events<'a>(
                             &mut stats,
                             unified_response,
                         );
-                        continue;
+                        stats.log_summary("response_completed");
+                        return true;
                     }
                 }
             }
             "response.done" => {
-                if received_finish_reason {
-                    continue;
-                }
                 let model_response_replay = completed_replay_capture(
                     event.response.as_ref(),
                     &done_items_by_output_index,
@@ -868,7 +856,6 @@ pub(crate) async fn handle_responses_events<'a>(
                 }
                 match event.response.map(serde_json::from_value::<ResponsesDone>) {
                     Some(Ok(response)) => {
-                        received_finish_reason = true;
                         let unified_response = UnifiedResponse {
                             usage: response.usage.map(Into::into),
                             tool_call_completion: Some(responses_completed_tool_call_completion(
@@ -890,7 +877,8 @@ pub(crate) async fn handle_responses_events<'a>(
                             expected_prompt_cache_key_hash.as_deref(),
                             response_prompt_cache_key_hash.as_deref(),
                         );
-                        continue;
+                        stats.log_summary("response_done");
+                        return true;
                     }
                     Some(Err(e)) => {
                         let error_msg = format!("Failed to parse response.done payload: {}", e);
@@ -901,7 +889,6 @@ pub(crate) async fn handle_responses_events<'a>(
                         return false;
                     }
                     None => {
-                        received_finish_reason = true;
                         let unified_response = UnifiedResponse {
                             tool_call_completion: Some(responses_completed_tool_call_completion(
                                 saw_function_call,
@@ -916,7 +903,8 @@ pub(crate) async fn handle_responses_events<'a>(
                             &mut stats,
                             unified_response,
                         );
-                        continue;
+                        stats.log_summary("response_done");
+                        return true;
                     }
                 }
             }
@@ -938,9 +926,6 @@ pub(crate) async fn handle_responses_events<'a>(
             "response.incomplete" => {
                 // Prefer returning partial output (rust-genai behavior) instead of hard-failing the round.
                 // Still mark finish_reason so the caller can decide how to handle it.
-                if received_finish_reason {
-                    continue;
-                }
                 let reason = event
                     .response
                     .as_ref()
@@ -968,7 +953,6 @@ pub(crate) async fn handle_responses_events<'a>(
                     .and_then(|r| r.usage)
                     .map(Into::into);
 
-                received_finish_reason = true;
                 let unified_response = UnifiedResponse {
                     usage,
                     tool_call_completion: Some(completion),
@@ -981,7 +965,8 @@ pub(crate) async fn handle_responses_events<'a>(
                     &mut stats,
                     unified_response,
                 );
-                continue;
+                stats.log_summary("response_incomplete");
+                return true;
             }
             _ => {}
         }
@@ -1377,5 +1362,61 @@ mod tests {
 
         assert!(completed_replay_capture(None, &done_items, true).is_none());
         assert!(completed_replay_capture(None, &done_items, false).is_none());
+    }
+
+    #[tokio::test]
+    async fn response_completed_finishes_without_waiting_for_stream_eof() {
+        use futures::StreamExt;
+        let (tx_event, mut rx_event) = tokio::sync::mpsc::unbounded_channel();
+        let completed = serde_json::json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_keepopen",
+                "output": [],
+                "usage": { "input_tokens": 5, "output_tokens": 2, "total_tokens": 7 }
+            }
+        })
+        .to_string();
+        let hanging_tail = futures::stream::pending::<anyhow::Result<String>>();
+        let stream = futures::stream::iter(vec![
+            Ok(serde_json::json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "delta": "done"
+            })
+            .to_string()),
+            Ok(completed),
+        ])
+        .chain(hanging_tail);
+
+        let finished = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            super::handle_responses_events(
+                Box::pin(stream),
+                tx_event,
+                None,
+                Some(std::time::Duration::from_secs(60)),
+                Some(std::time::Duration::from_secs(60)),
+                None,
+                false,
+            ),
+        )
+        .await
+        .expect("response.completed must finish immediately even if server keeps SSE open");
+
+        assert!(finished);
+        let mut texts = Vec::new();
+        let mut saw_finish = false;
+        while let Ok(item) = rx_event.try_recv() {
+            let chunk = item.expect("no error expected");
+            if let Some(text) = chunk.text {
+                texts.push(text);
+            }
+            if chunk.finish_reason.is_some() {
+                saw_finish = true;
+            }
+        }
+        assert_eq!(texts, vec!["done"]);
+        assert!(saw_finish);
     }
 }

@@ -674,14 +674,6 @@ pub struct AIConfig {
 /// in this contract.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelRequestContext {
-    /// First outgoing message in the active turn, after host-only messages and reminders
-    /// have been projected. A boundary at the end denotes a history-only request.
-    pub image_turn_start: Option<usize>,
-    /// Keep the latest user upload when the receiving model cannot reopen it.
-    pub retain_latest_user_image: bool,
-    /// Non-image input estimate calibrated from a matching text-only provider prefix.
-    /// Zero denotes that no comparable provider usage is available for this request.
-    pub minimum_non_image_input_tokens: usize,
     /// Opaque execution-lifetime identity, distinct from shareable prompt-cache lineage.
     /// Absence means a standalone request with no reusable transport continuation.
     pub conversation_scope: Option<std::sync::Arc<String>>,
@@ -949,6 +941,34 @@ pub struct RemoteModelRouting {
 /// Upper bound accepted for a single image generation request. Dialects with a
 /// tighter provider limit clamp further inside the adapter.
 pub const MAX_IMAGES_PER_GENERATION_REQUEST: u32 = 10;
+
+/// Default request endpoint for a named image provider. An empty value requires
+/// an explicit deployment endpoint for providers that can be configured.
+pub const fn image_provider_default_endpoint(id: &str) -> &'static str {
+    match id.as_bytes() {
+        b"siliconflow" => "https://api.siliconflow.cn/v1/images/generations",
+        b"seedream" => "https://ark.cn-beijing.volces.com/api/v3/images/generations",
+        b"zhipu" => "https://open.bigmodel.cn/api/paas/v4/images/generations",
+        b"xai" => "https://api.x.ai/v1/images/generations",
+        b"recraft" => "https://external.api.recraft.ai/v1/images/generations/raster",
+        b"together" => "https://api.together.ai/v1/images/generations",
+        b"gemini" => "https://generativelanguage.googleapis.com/v1beta/interactions",
+        b"minimax" => "https://api.minimax.cn/v1/image_generation",
+        b"tencent" => "https://tokenhub.tencentmaas.com/v1/wand/hunyuan-image/v35-generation",
+        b"ideogram" => "https://api.ideogram.ai/v2/image/generate/{model}",
+        b"openrouter" => "https://openrouter.ai/api/v1/images",
+        b"flux" => "https://api.bfl.ai/v1/{model}",
+        b"kling" => "https://api-singapore.klingai.com/image-generation/kling-4.0",
+        b"baidu" => "https://qianfan.baidubce.com/beta/image/qianfan-image-v1",
+        b"fal" => "https://queue.fal.run/{model}",
+        b"replicate" => "https://api.replicate.com/v1/models/{model}/predictions",
+        b"leonardo" => "https://cloud.leonardo.ai/api/rest/v1/generations",
+        b"adobe" => "https://firefly-api.adobe.io/v3/images/generate-async",
+        b"stability" => "https://api.stability.ai/v2beta/stable-image/generate/core",
+        b"comfy" => "https://stability.comfy.org/v2beta/stable-image/generate/core",
+        _ => "",
+    }
+}
 
 /// Wire protocol used by an image generation provider.
 ///

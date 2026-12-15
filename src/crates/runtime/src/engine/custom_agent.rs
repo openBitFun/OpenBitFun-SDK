@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_CUSTOM_MODE_TOOLS: &[&str] = &[
     "Read",
+    "view_image",
     "Glob",
     "Grep",
     "Write",
@@ -440,9 +441,25 @@ pub fn validate_custom_agent_definition(
 
     let valid_tools_set: HashSet<&str> = context.valid_tools.iter().map(String::as_str).collect();
     let original_tools = std::mem::take(&mut definition.tools);
-    let (valid_tools, invalid_tools): (Vec<_>, Vec<_>) = original_tools
-        .into_iter()
-        .partition(|tool| valid_tools_set.contains(tool.as_str()));
+    let mut valid_tools = Vec::new();
+    let mut invalid_tools = Vec::new();
+    let mut seen_valid = HashSet::new();
+    for tool in original_tools {
+        let canonical = if valid_tools_set.contains(tool.as_str()) {
+            Some(tool.as_str())
+        } else if tool == "analyze_image" && valid_tools_set.contains("view_image") {
+            Some("view_image")
+        } else {
+            None
+        };
+        if let Some(name) = canonical {
+            if seen_valid.insert(name.to_string()) {
+                valid_tools.push(name.to_string());
+            }
+        } else {
+            invalid_tools.push(tool);
+        }
+    }
 
     let writable_review_tools;
     if definition.kind == CustomAgentKind::Subagent && definition.review {

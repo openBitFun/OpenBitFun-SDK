@@ -4,24 +4,25 @@
 
 pub use crate::tool_contracts::computer_use::{
     app_input_settle_decision, app_input_settle_next_wait_ms, clamp_point_crop_half_extent,
-    parse_windows_accelerator_display, suggested_point_crop_half_extent_from_native_bounds,
-    AppClickParams, AppInfo, AppInputAction, AppInputSettle, AppInputSettlePolicy,
-    AppInputSettleStatus, AppMenuShortcut, AppSelector, AppShortcutsSnapshot, AppStateSnapshot,
-    AppWaitPredicate, AppWindowInfo, AxNode, CaptureFrameInfo, ClickIndexTarget, ClickTarget,
-    ComputerScreenshot, ComputerUseAuxiliaryWindow, ComputerUseDisplayInfo,
-    ComputerUseForegroundApplication, ComputerUseImageContentRect, ComputerUseImageGlobalBounds,
-    ComputerUseImplicitScreenshotCenter, ComputerUseInteractionScreenshotKind,
-    ComputerUseInteractionState, ComputerUseLastMutationKind, ComputerUseNavigateQuadrant,
-    ComputerUseNavigationRect, ComputerUsePermissionSnapshot, ComputerUsePointerGlobal,
-    ComputerUseScreenshotParams, ComputerUseScreenshotRefinement, ComputerUseSessionSnapshot,
-    ComputerUseZoomRegion, InteractiveActionResult, InteractiveClickParams, InteractiveElement,
-    InteractiveScrollParams, InteractiveTypeTextParams, InteractiveView, InteractiveViewOpts,
-    OcrAccessibilityHit, OcrRegionNative, OcrTextMatch, OpenAppResult, ScreenshotCropCenter,
-    UiElementLocateQuery, UiElementLocateResult, VisualActionResult, VisualClickParams,
-    VisualImageRegion, VisualMark, VisualMarkView, VisualMarkViewOpts,
-    COMPUTER_USE_POINT_CROP_HALF_DEFAULT, COMPUTER_USE_POINT_CROP_HALF_MAX,
-    COMPUTER_USE_POINT_CROP_HALF_MIN, COMPUTER_USE_QUADRANT_CLICK_READY_MAX_LONG_EDGE,
-    COMPUTER_USE_QUADRANT_EDGE_EXPAND_PX,
+    find_char_text_selection, find_utf16_text_selection, parse_windows_accelerator_display,
+    suggested_point_crop_half_extent_from_native_bounds, AppClickParams, AppInfo, AppInputAction,
+    AppInputSettle, AppInputSettlePolicy, AppInputSettleStatus, AppMenuShortcut, AppSelector,
+    AppShortcutsSnapshot, AppStateReadOptions, AppStateSnapshot, AppWaitPredicate, AppWindowInfo,
+    AxNode, CaptureFrameInfo, ClickIndexTarget, ClickTarget, ComputerScreenshot,
+    ComputerUseAuxiliaryWindow, ComputerUseDisplayInfo, ComputerUseForegroundApplication,
+    ComputerUseImageContentRect, ComputerUseImageGlobalBounds, ComputerUseImplicitScreenshotCenter,
+    ComputerUseInteractionScreenshotKind, ComputerUseInteractionState, ComputerUseLastMutationKind,
+    ComputerUseNavigateQuadrant, ComputerUseNavigationRect, ComputerUsePermissionSnapshot,
+    ComputerUsePointerGlobal, ComputerUseScreenshotParams, ComputerUseScreenshotRefinement,
+    ComputerUseSessionSnapshot, ComputerUseZoomRegion, InteractiveActionResult,
+    InteractiveClickParams, InteractiveElement, InteractiveScrollParams, InteractiveTypeTextParams,
+    InteractiveView, InteractiveViewOpts, OcrAccessibilityHit, OcrRegionNative, OcrTextMatch,
+    OpenAppResult, ScreenshotCropCenter, TextSelectionMode, UiElementLocateQuery,
+    UiElementLocateResult, VisualActionResult, VisualClickParams, VisualImageRegion, VisualMark,
+    VisualMarkView, VisualMarkViewOpts, COMPUTER_USE_POINT_CROP_HALF_DEFAULT,
+    COMPUTER_USE_POINT_CROP_HALF_MAX, COMPUTER_USE_POINT_CROP_HALF_MIN,
+    COMPUTER_USE_QUADRANT_CLICK_READY_MAX_LONG_EDGE, COMPUTER_USE_QUADRANT_EDGE_EXPAND_PX,
+    MAX_CLICK_HOLD_MS,
 };
 
 use async_trait::async_trait;
@@ -94,6 +95,15 @@ pub trait ComputerUseHost: Send + Sync + std::fmt::Debug {
             "[ZOOM_UNSUPPORTED] This host does not advertise app-zoom-v1; observe the full window instead",
         ))
     }
+    /// Level-3 background restore of a minimized/hidden target window without
+    /// stealing foreground focus from the user (e.g. Windows `SW_SHOWNOACTIVATE`,
+    /// macOS unhide + `AXMinimized=false` while preserving prior frontmost app).
+    /// Returns whether window visibility changed.
+    async fn show_window(&self, _app: AppSelector) -> OpenBitFunResult<bool> {
+        Err(OpenBitFunError::tool(
+            "[SHOW_WINDOW_UNSUPPORTED] This host cannot restore a window in the background without stealing focus",
+        ))
+    }
     /// Foreground-only recovery of a selected window that has no live surface:
     /// unhide its application and un-minimize the window. Returns whether a
     /// window state was changed; the caller prepares the target again.
@@ -108,6 +118,16 @@ pub trait ComputerUseHost: Send + Sync + std::fmt::Debug {
         Err(OpenBitFunError::tool(
             "[CONTROL_UNSUPPORTED] This host has no control-session provider",
         ))
+    }
+    /// Trusted runtime identity, separate from model-supplied control arguments.
+    /// Hosts that track user revocation can reject a restart in the same turn.
+    async fn start_control_for_turn(
+        &self,
+        owner: &str,
+        _turn: Option<&str>,
+        request: ControlStartRequest,
+    ) -> OpenBitFunResult<ControlSnapshot> {
+        self.start_control(owner, request).await
     }
     fn control_snapshot(&self) -> ControlSnapshot {
         ControlSnapshot::default()
@@ -134,6 +154,15 @@ pub trait ComputerUseHost: Send + Sync + std::fmt::Debug {
     ) -> OpenBitFunResult<Option<Box<dyn ComputerUseActionLease>>> {
         Ok(None)
     }
+    /// Also supply the turn for hosts that start control on first observation.
+    async fn acquire_control_action_for_turn(
+        &self,
+        owner: &str,
+        _turn: Option<&str>,
+        action: &str,
+    ) -> OpenBitFunResult<Option<Box<dyn ComputerUseActionLease>>> {
+        self.acquire_control_action(owner, action).await
+    }
     async fn permission_snapshot(&self) -> OpenBitFunResult<ComputerUsePermissionSnapshot>;
 
     /// Platform-specific prompt (e.g. macOS accessibility dialog).
@@ -147,6 +176,15 @@ pub trait ComputerUseHost: Send + Sync + std::fmt::Debug {
         &self,
         params: ComputerUseScreenshotParams,
     ) -> OpenBitFunResult<ComputerScreenshot>;
+
+    /// One compact observation of the prepared window (window-frame-feedback-v1).
+    /// Retain its exact coordinate map. Never substitute a display capture or
+    /// a preview cached before the current request.
+    async fn capture_window_frame(&self) -> OpenBitFunResult<ComputerScreenshot> {
+        Err(OpenBitFunError::tool(
+            "[FRAME_FEEDBACK_UNAVAILABLE] The host cannot capture a bound window frame",
+        ))
+    }
 
     /// Full-screen capture for **UI / human verification only**. Must **not** replace
     /// `last_pointer_map`, navigation focus, or `last_screenshot_refinement` (unlike [`screenshot_display`](Self::screenshot_display)).
@@ -523,6 +561,23 @@ pub trait ComputerUseHost: Send + Sync + std::fmt::Debug {
             snapshot.screenshot = None;
         }
         Ok(snapshot)
+    }
+
+    /// Extended observation read with budget, menu, detail, and incremental
+    /// diff controls (`ax-tree-diff-v1`). Older providers fall back seamlessly
+    /// to [`Self::get_app_state_with_options`].
+    async fn get_app_state_with_read_options(
+        &self,
+        app: AppSelector,
+        options: AppStateReadOptions,
+    ) -> OpenBitFunResult<AppStateSnapshot> {
+        self.get_app_state_with_options(
+            app,
+            options.max_depth,
+            options.focus_window_only,
+            options.include_image,
+        )
+        .await
     }
 
     /// Whether this host can enumerate a target application's menu-bar

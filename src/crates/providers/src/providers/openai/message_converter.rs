@@ -738,7 +738,6 @@ impl OpenAIMessageConverter {
         }
     }
 
-    #[cfg(feature = "vision-input")]
     pub(crate) fn can_render_user_part(part: &Value, format: ApiFormat) -> bool {
         ContentPart::parse(part, "user", format).is_some()
     }

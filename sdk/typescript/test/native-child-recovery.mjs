@@ -38,8 +38,8 @@ export function createChildScenario(cut) {
       return calls(call(0, "join", "AgentWait", {}));
     }
     childRuns.launch++;
-    return calls(call(0, "fork-done", "AgentFork", { agent_id: "finished", prompt: "FINISHED_BRANCH" }),
-      call(1, "fork-held", "AgentSpawn", { agent_id: "held", fork_context: true, prompt: "HELD_BRANCH" }));
+    return calls(call(0, "spawn-done", "AgentSpawn", { agent_id: "finished", agent_type: "GeneralPurpose", model_id: "inherit", prompt: "FINISHED_BRANCH" }),
+      call(1, "fork-held", "AgentFork", { agent_id: "held", prompt: "HELD_BRANCH" }));
   }
 
   async function verify({ query, originalId, tickets, journalPath, restart }) {

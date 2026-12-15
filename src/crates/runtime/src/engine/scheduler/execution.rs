@@ -48,6 +48,9 @@ pub trait CancellationEffects<T>: Sync {
         descendants: bool,
     ) -> Result<(), String>;
     async fn abandon_interrupted(&self, session_id: &str, turn_id: &str) -> Result<(), String>;
+    fn session_matches_active_turn(&self, _session_id: &str, _turn_id: &str) -> bool {
+        false
+    }
 }
 
 impl<T: Send + Sync> DialogExecution<T> {
@@ -68,7 +71,9 @@ impl<T: Send + Sync> DialogExecution<T> {
             effects.finish_queued(session_id, turn).await;
             return Ok(true);
         }
-        if self.active_turns.matches_turn(session_id, turn_id) {
+        if self.active_turns.matches_turn(session_id, turn_id)
+            || effects.session_matches_active_turn(session_id, turn_id)
+        {
             effects
                 .stop_active(session_id, turn_id, descendants)
                 .await?;

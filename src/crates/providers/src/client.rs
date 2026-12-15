@@ -280,7 +280,7 @@ impl AIClient {
         trace: Option<ModelExchangeTraceConfig>,
     ) -> Result<StreamResponse> {
         let messages = self
-            .prepare_message_inputs(messages, tools.as_deref(), None, extra_body.as_ref())
+            .prepare_message_inputs(messages, extra_body.as_ref())
             .await?;
         self.send_prepared_message_stream(
             messages,
@@ -319,12 +319,7 @@ impl AIClient {
     ) -> Result<StreamResponse> {
         let custom_body = self.config.custom_request_body.clone();
         let messages = self
-            .prepare_message_inputs(
-                messages,
-                tools.as_deref(),
-                request_context.as_ref(),
-                custom_body.as_ref(),
-            )
+            .prepare_message_inputs(messages, custom_body.as_ref())
             .await?;
         self.send_prepared_message_stream(messages, tools, custom_body, 1, trace, request_context)
             .await
@@ -442,12 +437,7 @@ impl AIClient {
         let request_context =
             crate::providers::shared::prepare_request_context(self, request_context);
         let messages = self
-            .prepare_message_inputs(
-                messages,
-                tools.as_deref(),
-                request_context.as_ref(),
-                extra_body.as_ref(),
-            )
+            .prepare_message_inputs(messages, extra_body.as_ref())
             .await?;
         for attempt in 0..max_attempts {
             let stream_response = match self
@@ -527,62 +517,20 @@ impl AIClient {
     async fn prepare_message_inputs(
         &self,
         messages: Vec<Message>,
-        tools: Option<&[ToolDefinition]>,
-        request_context: Option<&ModelRequestContext>,
         extra_body: Option<&serde_json::Value>,
     ) -> Result<Vec<Message>> {
-        // A model of another device: the owner applies its own request
-        // policy (images, extra body, retries) to the round.
-        if ApiFormat::parse(&self.config.format)? == ApiFormat::Relay {
-            let _ = (tools, request_context, extra_body);
+        let format = ApiFormat::parse(&self.config.format)?;
+        if format == ApiFormat::Relay {
             return Ok(messages);
         }
-        // Project only the outgoing copy, against the actual selected client.
         responses_websocket::validate(self)?;
-        // Account/channel failover and direct analysis calls share this boundary.
-        let messages = image_budget::project(
-            messages,
-            self.config.max_images_per_request,
-            request_context.and_then(|context| context.image_turn_start),
-            ApiFormat::parse(&self.config.format)?,
-            request_context.map_or_else(
-                || tools.is_none_or(<[_]>::is_empty),
-                |context| context.retain_latest_user_image,
-            ),
-        )?;
-        image_budget::validate_extra_body(self.config.max_images_per_request, extra_body)?;
-        #[cfg(feature = "vision-input")]
-        let replaced = image_budget::context::validate_override(
-            self,
-            &messages,
-            tools,
-            request_context,
-            extra_body,
-        )?;
-        #[cfg(feature = "vision-input")]
-        let messages = if !replaced
-            && messages
-                .iter()
-                .any(image_budget::context::may_contain_images)
-        {
-            let budget = image_budget::context::Budget::for_request(
-                self,
-                tools,
-                request_context,
-                extra_body,
-            )?;
-            // Decoding and resampling a large screenshot can occupy a CPU for
-            // a full scheduling slice. Keep it off the async transport worker.
-            tokio::task::spawn_blocking(move || -> Result<_> {
-                let mut messages = messages;
-                image_budget::context::apply(&mut messages, budget)?;
-                Ok(messages)
-            })
-            .await??
-        } else {
-            messages
-        };
-        Ok(messages)
+        let limit = self.config.max_images_per_request;
+        image_budget::validate_extra_body(limit, extra_body)?;
+        if limit != Some(0) && !messages.iter().any(image_budget::may_contain_images) {
+            return Ok(messages);
+        }
+        // Resampling must stay off the async transport worker.
+        tokio::task::spawn_blocking(move || image_budget::project(messages, limit, format)).await?
     }
 
     async fn send_prepared_message_stream(

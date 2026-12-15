@@ -79,6 +79,7 @@ pub fn sanitize_message_for_persistence(message: &Message) -> Cow<'_, Message> {
         MessageContent::Multimodal { images, .. } => {
             for image in images.iter_mut() {
                 if image.data_url.as_ref().is_some_and(|v| !v.is_empty()) {
+                    let dimensions = Message::user_image_dimensions(image);
                     image.data_url = None;
 
                     let mut metadata = image
@@ -89,6 +90,10 @@ pub fn sanitize_message_for_persistence(message: &Message) -> Cow<'_, Message> {
                         metadata = serde_json::json!({ "raw_metadata": metadata });
                     }
                     if let Some(obj) = metadata.as_object_mut() {
+                        if let Some((width, height)) = dimensions {
+                            obj.insert("width".into(), width.into());
+                            obj.insert("height".into(), height.into());
+                        }
                         obj.insert("has_data_url".to_string(), serde_json::json!(true));
                     }
                     image.metadata = Some(metadata);
@@ -101,8 +106,15 @@ pub fn sanitize_message_for_persistence(message: &Message) -> Cow<'_, Message> {
             ..
         } => {
             redact_data_url_in_json(result);
-            if image_attachments.is_some() {
-                *image_attachments = None;
+            if let Some(images) = image_attachments.take() {
+                if !sanitized.metadata.tool_image_references.is_empty() {
+                    sanitized.metadata.tool_image_dimensions = images
+                        .iter()
+                        .map(|image| {
+                            super::inline_image_dimensions(&image.mime_type, &image.data_base64)
+                        })
+                        .collect();
+                }
             }
         }
         _ => {}

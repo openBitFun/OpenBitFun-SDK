@@ -1,9 +1,7 @@
 //! Model-specific image input budgets for an outgoing request copy.
 
-#[cfg(feature = "vision-input")]
-pub(super) mod context;
-#[cfg(all(test, feature = "vision-input"))]
-mod context_tests;
+mod history;
+use history::bound_history;
 
 use crate::client::format::ApiFormat;
 use crate::types::Message;
@@ -33,18 +31,24 @@ pub(super) fn validate_extra_body(
     Ok(())
 }
 
-/// Send pixels for new inputs and retain references to images in history.
-/// Keep the newest pending images within the selected model's count limit.
-/// Within one message, retain the first images in their original order. Tool
-/// identities, text, reasoning and replay state are otherwise left intact.
+pub(super) fn may_contain_images(message: &Message) -> bool {
+    message
+        .tool_image_attachments
+        .as_ref()
+        .is_some_and(|images| !images.is_empty())
+        || (message.role == "user"
+            && message
+                .content
+                .as_deref()
+                .is_some_and(|s| s.trim_start().starts_with('[')))
+}
+
 pub(super) fn project(
     mut messages: Vec<Message>,
     max_images: Option<usize>,
-    turn_start: Option<usize>,
     format: ApiFormat,
-    retain_latest_user_image: bool,
 ) -> Result<Vec<Message>> {
-    project_history(&mut messages, turn_start, format, retain_latest_user_image);
+    bound_history(&mut messages, format)?;
     let Some(mut remaining) = max_images else {
         return Ok(messages);
     };
@@ -131,74 +135,6 @@ pub(super) fn smaller_tool_batch(messages: &[Message]) -> Option<Vec<Message>> {
     }
     reduced.reverse();
     Some(reduced)
-}
-
-/// A response confirms receipt of all preceding inputs. Consecutive user
-/// messages or parallel tool results after it may still await their first send.
-fn project_history(
-    messages: &mut [Message],
-    turn_start: Option<usize>,
-    format: ApiFormat,
-    retain_latest_user_image: bool,
-) {
-    let turn_start = turn_start.unwrap_or(0).min(messages.len());
-    let pending_start = messages[turn_start..]
-        .iter()
-        .rposition(|message| message.role == "assistant")
-        .map_or(turn_start, |index| turn_start + index + 1);
-    let retained = retain_latest_user_image
-        .then(|| {
-            messages.iter().rposition(|message| {
-                message.role == "user"
-                    && user_parts(&message.content, format)
-                        .is_some_and(|parts| parts.iter().any(is_image_part))
-            })
-        })
-        .flatten();
-    for (index, message) in messages[..pending_start].iter_mut().enumerate() {
-        match message.role.as_str() {
-            "tool" => {
-                if let Some(images) = message
-                    .tool_image_attachments
-                    .take()
-                    .filter(|images| !images.is_empty())
-                {
-                    let text = message.content.get_or_insert_with(String::new);
-                    text.push_str(&format!(
-                        "\n[{} earlier tool image(s). Read the source again if pixels are needed.]",
-                        images.len()
-                    ));
-                }
-            }
-            "user" if Some(index) != retained => {
-                let Some(mut parts) = user_parts(&message.content, format) else {
-                    continue;
-                };
-                let mut changed = false;
-                for part in parts.iter_mut().filter(|part| is_image_part(part)) {
-                    let url = &part["image_url"];
-                    let reference = url["url"]
-                        .as_str()
-                        .or_else(|| url.as_str())
-                        .or_else(|| part["source"]["url"].as_str())
-                        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
-                        .or_else(|| part["file_id"].as_str())
-                        .or_else(|| part["source"]["file_id"].as_str());
-                    let text = match reference {
-                        Some(reference) => format!("[Earlier image reference: {reference}]"),
-                        None => "[Earlier image. Reattach or read it again if pixels are needed.]"
-                            .into(),
-                    };
-                    *part = json!({"type":"text", "text":text});
-                    changed = true;
-                }
-                if changed {
-                    message.content = Some(Value::Array(parts).to_string());
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 // OpenAI treats an unrecognized array as literal text. Gemini recognizes
@@ -327,7 +263,7 @@ mod tests {
     use crate::types::ToolImageAttachment;
 
     fn project(messages: Vec<Message>, max_images: Option<usize>) -> Result<Vec<Message>> {
-        super::project(messages, max_images, None, ApiFormat::OpenAIChat, false)
+        super::project(messages, max_images, ApiFormat::OpenAIChat)
     }
 
     fn image(id: &str) -> Value {
@@ -481,14 +417,14 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_continue_keeps_a_repeatable_text_reference() {
+    fn a_plain_continue_replays_images_within_the_configured_limit() {
         let mut history = vec![tool_images("batch", 4)];
         assert_eq!(count(&project(history.clone(), Some(5)).unwrap()), 4);
         assert_eq!(count(&project(history.clone(), Some(3)).unwrap()), 3);
         history.push(Message::assistant("I have inspected the images.".into()));
         history.push(Message::user("Continue.".into()));
         let projected = project(history.clone(), Some(3)).unwrap();
-        assert_eq!(count(&projected), 0);
+        assert_eq!(count(&projected), 3);
         assert_eq!(projected[2].content.as_deref(), Some("Continue."));
         assert_eq!(count(&history), 4);
         let expected = serde_json::to_value(&projected).unwrap();
@@ -640,10 +576,13 @@ mod tests {
         let mut selected = initial.clone();
         selected.config.max_images_per_request = Some(3);
         let mut history = vec![tool_images("batch", 4)];
-        // Use actual one-pixel images so the 4K window exercises the count limit.
+        // The provider accepts the request even when the local prompt estimate
+        // exceeds the advertised window. The configured count still applies.
+        selected.config.context_window = 256;
         for image in history[0].tool_image_attachments.as_mut().unwrap() {
             image.data_base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=".into();
         }
+        history.insert(0, Message::user("large prompt ".repeat(2_000)));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             initial
                 .send_message_once_with_trace_and_request_context(history.clone(), None, None, None)
@@ -667,7 +606,7 @@ mod tests {
         assert_eq!(requests.len(), 3);
         assert_eq!(wire_count(&requests[0]["messages"]), 4);
         assert_eq!(wire_count(&requests[1]["messages"]), 3);
-        assert_eq!(wire_count(&requests[2]["messages"]), 0);
+        assert_eq!(wire_count(&requests[2]["messages"]), 3);
         assert_eq!(count(&history), 4);
     }
 
@@ -692,21 +631,14 @@ mod tests {
             Message::user("Review the details.".into()),
         ];
         let original = serde_json::to_value(&messages).unwrap();
-        let projected = super::project(
-            messages.clone(),
-            None,
-            None,
-            ApiFormat::OpenAIResponses,
-            false,
-        )
-        .unwrap();
+        let projected = super::project(messages.clone(), None, ApiFormat::OpenAIResponses).unwrap();
         let old = projected[0].content.as_deref().unwrap();
         assert!(
             old.contains(url)
                 && old.contains("file-diagram")
                 && old.contains("Compare these images")
         );
-        assert!(!old.contains("unrepeatable-pixels"));
+        assert!(old.contains("unrepeatable-pixels"));
         assert_eq!(projected[1].content, messages[1].content);
         assert_eq!(projected[3].content, messages[3].content);
         assert_eq!(serde_json::to_value(messages).unwrap(), original);
@@ -747,13 +679,25 @@ mod tests {
     #[test]
     fn recognizes_all_image_content_dialects_and_keeps_non_image_parts() {
         let dialects = [
-            image("pixels"),
-            json!({"type": "input_image", "image_url": "data:image/png;base64,pixels"}),
-            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "pixels"}}),
-            json!({"inline_data": {"mime_type": "image/png", "data": "pixels"}}),
-            json!({"inlineData": {"mimeType": "image/png", "data": "pixels"}}),
+            (ApiFormat::OpenAIChat, image("pixels")),
+            (
+                ApiFormat::OpenAIResponses,
+                json!({"type": "input_image", "image_url": "data:image/png;base64,pixels"}),
+            ),
+            (
+                ApiFormat::Anthropic,
+                json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "pixels"}}),
+            ),
+            (
+                ApiFormat::Gemini,
+                json!({"inline_data": {"mime_type": "image/png", "data": "pixels"}}),
+            ),
+            (
+                ApiFormat::Gemini,
+                json!({"inlineData": {"mimeType": "image/png", "data": "pixels"}}),
+            ),
         ];
-        for image_part in dialects {
+        for (format, image_part) in dialects {
             let text = json!({"type": "text", "text": "Preserve this text."});
             let parts = vec![
                 image_part.clone(),
@@ -761,8 +705,12 @@ mod tests {
                 image_part.clone(),
                 image_part,
             ];
-            let projected =
-                project(vec![Message::user(json!(parts).to_string())], Some(2)).unwrap();
+            let projected = super::project(
+                vec![Message::user(json!(parts).to_string())],
+                Some(2),
+                format,
+            )
+            .unwrap();
             let parts: Vec<Value> =
                 serde_json::from_str(projected[0].content.as_deref().unwrap()).unwrap();
             assert_eq!(parts.iter().filter(|part| is_image_part(part)).count(), 2);
@@ -796,7 +744,7 @@ mod tests {
             (ApiFormat::Gemini, "gemini-3-pro"),
             (ApiFormat::Gemini, "gemini-2.5-pro"),
         ] {
-            let projected = super::project(history.clone(), None, None, format, false).unwrap();
+            let projected = super::project(history.clone(), None, format).unwrap();
             let wire = match format {
                 ApiFormat::OpenAIChat => OpenAIMessageConverter::convert_messages(projected),
                 ApiFormat::OpenAIResponses => {
@@ -828,7 +776,7 @@ mod tests {
                 }
             }
             assert!(result.to_string().contains("Image attached"));
-            assert_eq!(wire_count(&Value::Array(wire)), 0);
+            assert!(wire_count(&Value::Array(wire)) >= 2);
         }
     }
 
@@ -843,7 +791,12 @@ mod tests {
                     {"type": "text", "text": "Inspect these images."}
                 ]).to_string());
             }
-            let projected = project(vec![user, tool_images("a", 2)], Some(3)).unwrap();
+            let projected = super::project(
+                vec![user, tool_images("a", 2)],
+                Some(3),
+                ApiFormat::parse(format).unwrap(),
+            )
+            .unwrap();
             let wire = match format {
                 "openai" => json!(OpenAIMessageConverter::convert_messages(projected)),
                 "responses" => {

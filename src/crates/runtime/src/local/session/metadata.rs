@@ -250,6 +250,15 @@ pub fn refresh_session_metadata_from_turns(
     } else {
         metadata.last_turn = None;
         metadata.last_prompt_suggestion = None;
+        metadata.unread_completion = None;
+        metadata.needs_user_attention = None;
+        if let Some(object) = metadata
+            .custom_metadata
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            object.remove("unreadCompletionTarget");
+        }
     }
     if metadata
         .current_context_usage

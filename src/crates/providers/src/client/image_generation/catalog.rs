@@ -1,4 +1,5 @@
 use super::{ImageGenerationError, ImageGenerationErrorKind};
+use obf_agent_core::types::ai::image_provider_default_endpoint;
 use reqwest::{RequestBuilder, Url};
 use serde::Serialize;
 
@@ -54,12 +55,13 @@ pub(super) struct Provider {
 }
 
 macro_rules! provider {
-    ($id:literal, $label:literal, $protocol:ident, $endpoint:literal, $example:literal, [$($field:literal),* $(,)?]) => {
+    ($id:literal, $label:literal, $protocol:ident, $example:literal, [$($field:literal),* $(,)?]) => {{
+        let endpoint = image_provider_default_endpoint($id);
         Provider {
             preset: ImageProviderPreset {
                 id: $id,
                 label: $label,
-                endpoint_required: $endpoint.is_empty() && !matches!(Protocol::$protocol, Protocol::Unavailable),
+                endpoint_required: endpoint.is_empty() && !matches!(Protocol::$protocol, Protocol::Unavailable),
                 model_required: !$example.is_empty() || matches!(Protocol::$protocol, Protocol::Leonardo),
                 model_example: $example,
                 client_id_required: matches!(Protocol::$protocol, Protocol::Adobe),
@@ -67,10 +69,10 @@ macro_rules! provider {
                 fields: &[$($field),*],
                 available: !matches!(Protocol::$protocol, Protocol::Unavailable),
             },
-            endpoint: $endpoint,
+            endpoint,
             protocol: Protocol::$protocol,
         }
-    };
+    }};
 }
 
 static PROVIDERS: &[Provider] = &[
@@ -78,7 +80,6 @@ static PROVIDERS: &[Provider] = &[
         "siliconflow",
         "SiliconFlow",
         SiliconFlow,
-        "https://api.siliconflow.cn/v1/images/generations",
         "OpenMOSS-Team/MOSS-Image",
         [
             "size",
@@ -92,7 +93,6 @@ static PROVIDERS: &[Provider] = &[
         "seedream",
         "Volcengine Ark · Seedream",
         Seedream,
-        "https://ark.cn-beijing.volces.com/api/v3/images/generations",
         "doubao-seedream-4-5-251128",
         ["size"]
     ),
@@ -100,7 +100,6 @@ static PROVIDERS: &[Provider] = &[
         "zhipu",
         "Zhipu BigModel · GLM-Image",
         Zhipu,
-        "https://open.bigmodel.cn/api/paas/v4/images/generations",
         "glm-image",
         ["size"]
     ),
@@ -108,23 +107,14 @@ static PROVIDERS: &[Provider] = &[
         "xai",
         "xAI · Grok Imagine",
         Xai,
-        "https://api.x.ai/v1/images/generations",
         "grok-imagine-image-2.0",
         ["aspect_ratio", "resolution", "n"]
     ),
-    provider!(
-        "recraft",
-        "Recraft",
-        Recraft,
-        "https://external.api.recraft.ai/v1/images/generations/raster",
-        "recraftv4",
-        ["size", "n"]
-    ),
+    provider!("recraft", "Recraft", Recraft, "recraftv4", ["size", "n"]),
     provider!(
         "together",
         "Together AI",
         Together,
-        "https://api.together.ai/v1/images/generations",
         "black-forest-labs/FLUX.1-schnell",
         [
             "size",
@@ -139,7 +129,6 @@ static PROVIDERS: &[Provider] = &[
         "gemini",
         "Google · Gemini",
         Gemini,
-        "https://generativelanguage.googleapis.com/v1beta/interactions",
         "gemini-nano-banana-2.1",
         ["aspect_ratio", "resolution"]
     ),
@@ -148,14 +137,12 @@ static PROVIDERS: &[Provider] = &[
         "Google Cloud · Vertex Imagen",
         Imagen,
         "",
-        "",
         ["aspect_ratio", "n"]
     ),
     provider!(
         "minimax",
         "MiniMax",
         MiniMax,
-        "https://api.minimax.cn/v1/image_generation",
         "image-01",
         ["aspect_ratio", "n"]
     ),
@@ -163,23 +150,14 @@ static PROVIDERS: &[Provider] = &[
         "tencent",
         "Tencent TokenHub · Hy-Image",
         Tencent,
-        "https://tokenhub.tencentmaas.com/v1/wand/hunyuan-image/v35-generation",
         "hy-image-v3.5-preview",
         ["size", "seed"]
     ),
-    provider!(
-        "ideogram",
-        "Ideogram",
-        Ideogram,
-        "https://api.ideogram.ai/v2/image/generate/{model}",
-        "auto",
-        ["aspect_ratio"]
-    ),
+    provider!("ideogram", "Ideogram", Ideogram, "auto", ["aspect_ratio"]),
     provider!(
         "openrouter",
         "OpenRouter",
         OpenRouter,
-        "https://openrouter.ai/api/v1/images",
         "bytedance-seed/seedream-4.5",
         ["aspect_ratio", "resolution", "seed"]
     ),
@@ -187,7 +165,6 @@ static PROVIDERS: &[Provider] = &[
         "flux",
         "Black Forest Labs · FLUX",
         Flux,
-        "https://api.bfl.ai/v1/{model}",
         "flux-2-pro",
         ["size", "seed"]
     ),
@@ -195,7 +172,6 @@ static PROVIDERS: &[Provider] = &[
         "kling",
         "Kling AI",
         Kling,
-        "https://api-singapore.klingai.com/image-generation/kling-4.0",
         "",
         ["aspect_ratio", "resolution", "n"]
     ),
@@ -203,23 +179,14 @@ static PROVIDERS: &[Provider] = &[
         "baidu",
         "Baidu Qianfan",
         Baidu,
-        "https://qianfan.baidubce.com/beta/image/qianfan-image-v1",
         "",
         ["aspect_ratio", "resolution", "negative_prompt", "n"]
     ),
-    provider!(
-        "fal",
-        "fal",
-        Fal,
-        "https://queue.fal.run/{model}",
-        "fal-ai/flux/dev",
-        ["size", "seed", "n"]
-    ),
+    provider!("fal", "fal", Fal, "fal-ai/flux/dev", ["size", "seed", "n"]),
     provider!(
         "replicate",
         "Replicate",
         Replicate,
-        "https://api.replicate.com/v1/models/{model}/predictions",
         "black-forest-labs/flux-schnell",
         ["aspect_ratio", "seed"]
     ),
@@ -227,7 +194,6 @@ static PROVIDERS: &[Provider] = &[
         "leonardo",
         "Leonardo.Ai",
         Leonardo,
-        "https://cloud.leonardo.ai/api/rest/v1/generations",
         "7b592283-e8a7-4c5a-9ba6-d18c31f258b9",
         ["size", "n"]
     ),
@@ -235,23 +201,14 @@ static PROVIDERS: &[Provider] = &[
         "azure",
         "Microsoft Foundry · Azure OpenAI",
         Azure,
-        "",
         "gpt-image-1",
         ["size", "n", "quality", "background", "output_format"]
     ),
-    provider!(
-        "adobe",
-        "Adobe Firefly",
-        Adobe,
-        "https://firefly-api.adobe.io/v3/images/generate-async",
-        "",
-        ["size"]
-    ),
+    provider!("adobe", "Adobe Firefly", Adobe, "", ["size"]),
     provider!(
         "stability",
         "Stability AI",
         StableImage,
-        "https://api.stability.ai/v2beta/stable-image/generate/core",
         "",
         ["aspect_ratio", "seed", "negative_prompt", "output_format"]
     ),
@@ -259,11 +216,10 @@ static PROVIDERS: &[Provider] = &[
         "comfy",
         "Comfy · Stable Image",
         StableImage,
-        "https://stability.comfy.org/v2beta/stable-image/generate/core",
         "",
         ["aspect_ratio", "seed", "negative_prompt", "output_format"]
     ),
-    provider!("midjourney", "Midjourney", Unavailable, "", "", []),
+    provider!("midjourney", "Midjourney", Unavailable, "", []),
 ];
 
 pub fn image_provider_presets() -> Vec<&'static ImageProviderPreset> {

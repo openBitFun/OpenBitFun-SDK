@@ -168,6 +168,12 @@ impl ActiveDialogTurnStore {
         self.inner.contains_key(session_id)
     }
 
+    pub fn turn_id(&self, session_id: &str) -> Option<String> {
+        self.inner
+            .get(session_id)
+            .map(|turn| turn.turn_id().to_string())
+    }
+
     pub fn matches_turn(&self, session_id: &str, turn_id: &str) -> bool {
         self.inner
             .get(session_id)

@@ -31,6 +31,7 @@ pub(super) enum TimedStreamItem<T> {
 pub(super) struct StreamTimeoutController {
     first_effective_output_deadline: Option<Instant>,
     idle_timeout: Option<Duration>,
+    idle_deadline: Option<Instant>,
     first_effective_output_seen: bool,
 }
 
@@ -39,6 +40,7 @@ impl StreamTimeoutController {
         Self {
             first_effective_output_deadline: ttft_timeout.map(|timeout| Instant::now() + timeout),
             idle_timeout,
+            idle_deadline: None,
             first_effective_output_seen: false,
         }
     }
@@ -46,6 +48,9 @@ impl StreamTimeoutController {
     pub(super) fn observe_unified_response(&mut self, response: &UnifiedResponse) {
         if is_effective_stream_output(response) {
             self.first_effective_output_seen = true;
+            self.idle_deadline = self.idle_timeout.map(|timeout| Instant::now() + timeout);
+        } else if self.first_effective_output_seen && is_stream_progress_event(response) {
+            self.idle_deadline = self.idle_timeout.map(|timeout| Instant::now() + timeout);
         }
     }
 
@@ -58,7 +63,11 @@ impl StreamTimeoutController {
             );
         }
 
-        (self.idle_timeout, StreamTimeoutStage::Idle)
+        (
+            self.idle_deadline
+                .map(|deadline| deadline.saturating_duration_since(Instant::now())),
+            StreamTimeoutStage::Idle,
+        )
     }
 }
 
@@ -78,6 +87,14 @@ fn is_effective_stream_output(response: &UnifiedResponse) -> bool {
         })
 }
 
+fn is_stream_progress_event(response: &UnifiedResponse) -> bool {
+    response
+        .thinking_signature
+        .as_ref()
+        .is_some_and(|sig| !sig.is_empty())
+        || response.finish_reason.is_some()
+}
+
 pub(super) async fn next_stream_item<S>(
     stream: &mut S,
     timeout_controller: &StreamTimeoutController,
@@ -87,6 +104,7 @@ where
 {
     let (timeout, stage) = timeout_controller.timeout_for_wait();
     match timeout {
+        Some(timeout) if timeout.is_zero() => TimedStreamItem::TimedOut(stage),
         Some(timeout) => match tokio::time::timeout(timeout, stream.next()).await {
             Ok(Some(item)) => TimedStreamItem::Item(item),
             Ok(None) => TimedStreamItem::End,
@@ -140,5 +158,41 @@ mod tests {
             provider_metadata: Some(serde_json::json!({ "status": "ok" })),
             ..Default::default()
         }));
+    }
+
+    #[tokio::test]
+    async fn expired_ttft_deadline_times_out_even_when_stream_is_immediately_ready() {
+        let controller =
+            StreamTimeoutController::new(Some(Duration::ZERO), Some(Duration::from_secs(5)));
+        let mut ready_forever = futures::stream::repeat("keepalive");
+        let item = next_stream_item(&mut ready_forever, &controller).await;
+        assert!(matches!(
+            item,
+            TimedStreamItem::TimedOut(StreamTimeoutStage::Ttft)
+        ));
+    }
+
+    #[tokio::test]
+    async fn non_progress_chunks_do_not_extend_idle_deadline() {
+        let mut controller = StreamTimeoutController::new(
+            Some(Duration::from_secs(5)),
+            Some(Duration::from_millis(20)),
+        );
+        controller.observe_unified_response(&UnifiedResponse {
+            text: Some("first".into()),
+            ..Default::default()
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Metadata/keepalive-only responses must not reset idle_deadline.
+        controller.observe_unified_response(&UnifiedResponse {
+            response_model: Some("model-x".into()),
+            ..Default::default()
+        });
+        let mut ready_forever = futures::stream::repeat("empty-frame");
+        let item = next_stream_item(&mut ready_forever, &controller).await;
+        assert!(matches!(
+            item,
+            TimedStreamItem::TimedOut(StreamTimeoutStage::Idle)
+        ));
     }
 }
